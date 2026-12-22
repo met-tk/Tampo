@@ -13,7 +13,7 @@
 [![Runtime](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
 [![Algorithm](https://img.shields.io/badge/Algorithm-FSRS%20v4-FF6F00)](https://github.com/open-spaced-repetition/fsrs4anki)
 [![Release](https://img.shields.io/github/v/release/met-tk/Tampo?color=brightgreen)](https://github.com/met-tk/Tampo/releases/latest)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 [📥 下载最新安装包](https://github.com/met-tk/Tampo/releases/latest) • [📖 开发与架构交接文档](CONTEXT_HANDOVER.md) • [✨ 功能特性](#-核心特性)
 
@@ -125,5 +125,5 @@ powershell -ExecutionPolicy Bypass -File ".\build_publish.ps1"
 
 ## 📄 开源许可证
 
-本项目采用 [MIT License](LICENSE) 授权许可。
+本项目采用 [Apache License 2.0](LICENSE) 授权许可，署名详见 [NOTICE](NOTICE)。
 
