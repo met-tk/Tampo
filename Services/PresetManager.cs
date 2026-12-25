@@ -69,18 +69,30 @@ namespace NihongoVocab.Services
 
         public ObservableCollection<CleansingPreset> Presets { get; } = new();
 
-        public PresetManager()
+        public PresetManager(string? customFilePath = null)
         {
-            string appDataDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "NihongoVocab");
-
-            if (!Directory.Exists(appDataDir))
+            if (!string.IsNullOrWhiteSpace(customFilePath))
             {
-                Directory.CreateDirectory(appDataDir);
+                _presetsFilePath = customFilePath;
+                string? dir = Path.GetDirectoryName(customFilePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
             }
+            else
+            {
+                string appDataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "NihongoVocab");
 
-            _presetsFilePath = Path.Combine(appDataDir, "presets.json");
+                if (!Directory.Exists(appDataDir))
+                {
+                    Directory.CreateDirectory(appDataDir);
+                }
+
+                _presetsFilePath = Path.Combine(appDataDir, "presets.json");
+            }
             LoadPresets();
         }
 
@@ -106,9 +118,14 @@ namespace NihongoVocab.Services
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // 若文件损坏，忽略并使用默认
+                    CrashLogger.LogException(ex, "PresetManager.LoadPresets");
+                    try
+                    {
+                        File.Copy(_presetsFilePath, _presetsFilePath + ".corrupt", overwrite: true);
+                    }
+                    catch { }
                 }
             }
         }

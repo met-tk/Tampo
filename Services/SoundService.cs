@@ -85,6 +85,22 @@ namespace NihongoVocab.Services
             PlaySoundFileOrFallback(customPath, fallbackFile, fallbackBeep);
         }
 
+        public void PlayFile(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return;
+            Task.Run(() =>
+            {
+                try
+                {
+                    PlayAudioFile(filePath);
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.LogException(ex, "SoundService.PlayFile");
+                }
+            });
+        }
+
         private void PlaySoundFileOrFallback(string? customPath, string fallbackSystemWav, uint fallbackBeepType)
         {
             Task.Run(() =>
@@ -130,7 +146,9 @@ namespace NihongoVocab.Services
                     try
                     {
                         _mediaPlayer ??= new MediaPlayer();
+                        var oldSource = _mediaPlayer.Source as MediaSource;
                         _mediaPlayer.Source = MediaSource.CreateFromUri(new Uri(filePath));
+                        oldSource?.Dispose();
                         _mediaPlayer.Play();
                     }
                     catch (Exception ex)

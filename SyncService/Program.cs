@@ -124,6 +124,7 @@ namespace NihongoVocab.SyncService
                 // 4. 初始化数据库核心服务
                 dbService = new DatabaseService();
                 await dbService.InitializeAsync();
+                await SyncMergeEngine.SyncDayRolloverHourFromPreferencesAsync(dbService);
                 // 守护服务自身写库由 HTTP 合并结果通知客户端，不向自己的跨进程监听器重复发信号。
                 DatabaseService.IsAutoSyncOnStudyEnabled = false;
 
@@ -143,7 +144,8 @@ namespace NihongoVocab.SyncService
                         {
                             try
                             {
-                                long ver = await dbService.GetDataVersionAsync();
+                                await SyncMergeEngine.SyncDayRolloverHourFromPreferencesAsync(dbService);
+                                long ver = await dbService.GetSyncContentVersionAsync();
                                 if (httpServer != null)
                                 {
                                     await httpServer.BroadcastDataChangedAsync(ver);

@@ -22,13 +22,22 @@ namespace NihongoVocab.Views
             this.InitializeComponent();
             this.NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
             RestorePreferences();
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+            this.Loaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+                UpdateLocalizedStrings();
+            };
+            this.Unloaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+            };
             UpdateLocalizedStrings();
         }
 
         private void OnLanguageChanged(object? sender, EventArgs e)
         {
-            UpdateLocalizedStrings();
+            DispatcherQueue.TryEnqueue(UpdateLocalizedStrings);
         }
 
         private void UpdateLocalizedStrings()
@@ -199,6 +208,11 @@ namespace NihongoVocab.Views
             {
                 if (ptr.Properties.IsMiddleButtonPressed)
                 {
+                    if (MiddleClickLookupService.TryOpen(item.WordText))
+                    {
+                        e.Handled = true;
+                        return;
+                    }
                     ClipboardHelper.CopyText(item.WordText);
                     e.Handled = true;
                     return;

@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $env:APPDATA = "$root\.nuget_appdata"
 $buildRoot = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+$python = if (Test-Path "$root\.venv\Scripts\python.exe") { "$root\.venv\Scripts\python.exe" } else { "python" }
 
 function Assert-SafeGeneratedDirectory([string]$path) {
     $fullPath = [IO.Path]::GetFullPath($path)
@@ -38,11 +39,11 @@ if (Test-Path "$root\Installer\bin")       { Remove-Item "$root\Installer\bin"  
 if (Test-Path "$root\Installer\obj")       { Remove-Item "$root\Installer\obj"       -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host "  Generating smooth rounded icons from original ta.png..." -ForegroundColor DarkGray
-python "$root\tools\generate_icons.py"
+& $python "$root\tools\generate_icons.py"
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed." }
 
 Write-Host "[2/5] Publishing Release..." -ForegroundColor Cyan
-dotnet publish "$root\Tampo.csproj" -c Release -r win-x64 --self-contained true -p:PublishTrimmed=false -p:PublishSingleFile=false -p:PublishReadyToRun=false
+dotnet publish "$root\Tampo.csproj" -c Release -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -p:PublishTrimmed=false -p:PublishSingleFile=false -p:PublishReadyToRun=false
 if ($LASTEXITCODE -ne 0) { throw "Application publish failed." }
 
 Write-Host "[3/5] Syncing to publish directory..." -ForegroundColor Cyan
@@ -84,7 +85,7 @@ Get-ChildItem -Path $dst -File -Recurse |
 Write-Host "Done! Publish complete at $dst" -ForegroundColor Green
 
 # ---- Prepare Setup output directory ----------------------------------------
-$version = "1.5.3"
+$version = "1.6.3"
 $csprojContent = Get-Content "$root\Tampo.csproj" -Raw
 if ($csprojContent -match '<Version>([0-9\.]+)</Version>') {
     $version = $matches[1]
@@ -99,8 +100,30 @@ Assert-SafeGeneratedDirectory $setupDir
 New-Item -ItemType Directory -Path $setupDir -Force | Out-Null
 
 # ---- Pack payload and compile installer ------------------------------------
+$version4 = if ($version -match '^\d+\.\d+\.\d+$') { "$version.0" } else { $version }
 $payloadZip = "$root\Installer\payload.zip"
 if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue }
+
+# Publish lightweight payload-free Uninstall.exe into $dst before creating payload.zip
+$uninstallStage = "$root\Installer\bin\uninstall_stage"
+Assert-SafeGeneratedDirectory $uninstallStage
+if (Test-Path $uninstallStage) { Remove-Item $uninstallStage -Recurse -Force -ErrorAction SilentlyContinue }
+Write-Host "  Publishing lightweight Uninstall.exe..." -ForegroundColor DarkGray
+dotnet publish "$root\Installer\Tampo.Installer.csproj" `
+    -c Release -r win-x64 --self-contained true `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:AssemblyName="Uninstall" `
+    -p:Version=$version `
+    -p:AssemblyVersion=$version4 `
+    -p:FileVersion=$version4 `
+    -p:ProductVersion=$version `
+    -o $uninstallStage | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Uninstaller publish failed." }
+if (-not (Test-Path "$uninstallStage\Uninstall.exe")) { throw "Lightweight Uninstall.exe was not produced." }
+Copy-Item "$uninstallStage\Uninstall.exe" "$dst\Uninstall.exe" -Force
+Remove-Item "$dst\Uninstall.pdb" -Force -ErrorAction SilentlyContinue
+if (Test-Path $uninstallStage) { Remove-Item $uninstallStage -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host "  Packing application payload into installer archive..." -ForegroundColor DarkGray
 Compress-Archive -Path "$dst\*" -DestinationPath $payloadZip -CompressionLevel Optimal
@@ -112,6 +135,10 @@ dotnet publish "$root\Installer\Tampo.Installer.csproj" `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:AssemblyName="Tampo_Setup_v$version" `
+    -p:Version=$version `
+    -p:AssemblyVersion=$version4 `
+    -p:FileVersion=$version4 `
+    -p:ProductVersion=$version `
     -o $setupDir | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Installer publish failed." }
 

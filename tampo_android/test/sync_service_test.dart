@@ -101,4 +101,82 @@ void main() {
       expect(sync.syncLogsNotifier.value.first.message, 'Log 69');
     });
   });
+
+  group('SyncService epoch and clock-skew regression tests', () {
+    test('shouldTriggerAuthoritativeSync returns false on initial pairing empty storedEpoch', () {
+      expect(SyncService.shouldTriggerAuthoritativeSync(null, 'epoch_abc'), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('', 'epoch_abc'), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('   ', 'epoch_abc'), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('epoch_abc', 'epoch_abc'), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('epoch_abc', null), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('epoch_abc', ''), isFalse);
+      expect(SyncService.shouldTriggerAuthoritativeSync('epoch_old', 'epoch_new'), isTrue);
+    });
+
+    test('computeClockAdjustedSinceMs adjusts by clock skew and clamps at zero', () {
+      final base = DateTime.fromMillisecondsSinceEpoch(1700000000000, isUtc: true);
+      expect(
+        SyncService.computeClockAdjustedSinceMs(base, 30000, safetyBufferMs: 10000),
+        1700000020000,
+      );
+      expect(
+        SyncService.computeClockAdjustedSinceMs(base, -15000, safetyBufferMs: 10000),
+        1699999975000,
+      );
+      final nearZero = DateTime.fromMillisecondsSinceEpoch(2000, isUtc: true);
+      expect(
+        SyncService.computeClockAdjustedSinceMs(nearZero, 0, safetyBufferMs: 10000),
+        0,
+      );
+    });
+
+    test('isIncomingExplicitResetToNew separates same-clock reset check from cross-device skew', () {
+      final localStateAt = DateTime.utc(2026, 11, 1, 10, 0, 0);
+
+      // 电脑端时钟慢 5 秒 (_clockSkewMs = -5000) 且刚导入新词 (stateUpdatedAt == createdAt)
+      final remoteFreshImport = DateTime.utc(2026, 11, 1, 10, 0, 2);
+      expect(
+        SyncService.isIncomingExplicitResetToNew(
+          incomingState: WordLearningState.newWord.value,
+          incomingReps: 0,
+          localHasProgress: true,
+          incomingCreatedAt: remoteFreshImport,
+          incomingStateUpdatedAt: remoteFreshImport,
+          localStateUpdatedAt: localStateAt,
+          clockSkewMs: -5000,
+        ),
+        isFalse,
+      );
+
+      // 电脑端时钟快 5 秒 (_clockSkewMs = +5000)，新词创建 3 秒后显式重置，对齐时间仍晚于本地 2 秒
+      final remoteCreated = DateTime.utc(2026, 11, 1, 10, 0, 4);
+      final remoteExplicitReset = remoteCreated.add(const Duration(seconds: 3));
+      expect(
+        SyncService.isIncomingExplicitResetToNew(
+          incomingState: WordLearningState.newWord.value,
+          incomingReps: 0,
+          localHasProgress: true,
+          incomingCreatedAt: remoteCreated,
+          incomingStateUpdatedAt: remoteExplicitReset,
+          localStateUpdatedAt: localStateAt,
+          clockSkewMs: 5000,
+        ),
+        isTrue,
+      );
+
+      // 若对齐后反而早于本地时间，应被拒绝
+      expect(
+        SyncService.isIncomingExplicitResetToNew(
+          incomingState: WordLearningState.newWord.value,
+          incomingReps: 0,
+          localHasProgress: true,
+          incomingCreatedAt: remoteCreated,
+          incomingStateUpdatedAt: remoteExplicitReset,
+          localStateUpdatedAt: localStateAt.add(const Duration(seconds: 2)),
+          clockSkewMs: 5000,
+        ),
+        isFalse,
+      );
+    });
+  });
 }

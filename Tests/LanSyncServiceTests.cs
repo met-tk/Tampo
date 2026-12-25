@@ -306,7 +306,8 @@ namespace NihongoVocab.Tests
             var (dbPath, db, service) = CreateIsolatedSyncEnv();
             string testWord = "同步改判词_" + Guid.NewGuid().ToString("N").Substring(0, 6);
 
-            DateTime reviewTime = new DateTime(DateTime.Now.Year, DateTime.Now.Month, DateTime.Now.Day, 10, 30, 15, DateTimeKind.Local);
+            // 旧协议借用词的修改时间，必须晚于首次打卡，避免凌晨运行时构造未来的首次打卡。
+            DateTime reviewTime = DateTime.Now.AddMinutes(-1);
             var localWord = new Models.Word
             {
                 Text = testWord,

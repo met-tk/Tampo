@@ -9,6 +9,24 @@ namespace NihongoVocab.Services
         private static readonly object LogLock = new();
         private static readonly string LogDirectory;
         private static readonly string LogFilePath;
+        public static string? CustomLogFilePathForTesting { get; set; }
+
+        private static string EffectiveLogFilePath
+        {
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(CustomLogFilePathForTesting))
+                {
+                    string? dir = Path.GetDirectoryName(CustomLogFilePathForTesting);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                    return CustomLogFilePathForTesting;
+                }
+                return LogFilePath;
+            }
+        }
 
         static CrashLogger()
         {
@@ -31,7 +49,7 @@ namespace NihongoVocab.Services
             {
                 lock (LogLock)
                 {
-                    File.AppendAllText(LogFilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [INFO] {msg}\r\n", Encoding.UTF8);
+                    File.AppendAllText(EffectiveLogFilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [INFO] {msg}\r\n", Encoding.UTF8);
                 }
             }
             catch {}
@@ -63,7 +81,7 @@ namespace NihongoVocab.Services
                     sb.AppendLine("==================================================");
                     sb.AppendLine();
 
-                    File.AppendAllText(LogFilePath, sb.ToString(), Encoding.UTF8);
+                    File.AppendAllText(EffectiveLogFilePath, sb.ToString(), Encoding.UTF8);
                 }
             }
             catch
@@ -79,7 +97,7 @@ namespace NihongoVocab.Services
                 lock (LogLock)
                 {
                     string logLine = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] {message}{Environment.NewLine}";
-                    File.AppendAllText(LogFilePath, logLine, Encoding.UTF8);
+                    File.AppendAllText(EffectiveLogFilePath, logLine, Encoding.UTF8);
                 }
             }
             catch
@@ -87,6 +105,6 @@ namespace NihongoVocab.Services
             }
         }
 
-        public static string GetLogPath() => LogFilePath;
+        public static string GetLogPath() => CustomLogFilePathForTesting ?? LogFilePath;
     }
 }

@@ -16,6 +16,9 @@ namespace NihongoVocab.Models
 
         public DateTime ReviewDate { get; set; } = DateTime.Now;
 
+        // 保留原始打卡时间，独立记录最后一次改判。旧库迁移后为空。
+        public DateTime? RevisedAt { get; set; }
+
         public double StabilityBefore { get; set; }
 
         public double StabilityAfter { get; set; }

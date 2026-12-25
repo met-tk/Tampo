@@ -70,6 +70,41 @@ namespace NihongoVocab.Services
         public string ReviewTimeText => ReviewDate.ToString("HH:mm:ss");
     }
 
+    // 只承载高频统计查询需要的字段，避免为每一行构造完整的 Word/ReviewLog 对象。
+    internal sealed class WordListSummaryRow
+    {
+        public int Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public DateTime CreatedAt { get; set; }
+        public DateTime UpdatedAt { get; set; }
+        public int WordCount { get; set; }
+        public int UnreviewedCount { get; set; }
+    }
+
+    internal sealed class CalendarWordRow
+    {
+        public int Id { get; set; }
+        public string Text { get; set; } = string.Empty;
+        public DateTime CreatedAt { get; set; }
+    }
+
+    internal sealed class CalendarReviewRow
+    {
+        public DateTime ReviewDate { get; set; }
+        public string Text { get; set; } = string.Empty;
+    }
+
+    internal sealed class ReviewDateRow
+    {
+        public DateTime ReviewDate { get; set; }
+    }
+
+    internal sealed class RatingCountRow
+    {
+        public int Remembered { get; set; }
+        public int Forgotten { get; set; }
+    }
+
     public class DatabaseService
     {
         public static event Action? DataChanged;
@@ -187,98 +222,7 @@ namespace NihongoVocab.Services
             try
             {
                 if (_isInitialized) return;
-
-                _database = new SQLiteAsyncConnection(new SQLiteConnectionString(_dbPath, _openFlags, storeDateTimeAsTicks: true));
-
-                try
-                {
-                    await _database.ExecuteScalarAsync<string>("PRAGMA journal_mode=WAL;");
-                    await _database.ExecuteAsync("PRAGMA synchronous=NORMAL;");
-                    await _database.ExecuteScalarAsync<int>("PRAGMA busy_timeout=5000;");
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"PRAGMA WAL failed: {ex.Message}");
-                }
-
-                await _database.CreateTableAsync<Word>();
-                await _database.CreateTableAsync<WordList>();
-                await _database.CreateTableAsync<ReviewLog>();
-                await _database.CreateTableAsync<UserPreference>();
-                await _database.CreateTableAsync<SyncTombstone>();
-                await _database.CreateTableAsync<PairedDevice>();
-                await _database.CreateTableAsync<PairingSession>();
-
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_wordlistid ON Words(WordListId);");
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_state_nextrev ON Words(State, NextReviewDate);");
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_reviewlogs_wordid_revdate ON ReviewLogs(WordId, ReviewDate);");
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_reviewlogs_revdate ON ReviewLogs(ReviewDate);");
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_tombstones_type_key ON SyncTombstones(EntityType, EntityKey);");
-                await _database.ExecuteAsync("CREATE UNIQUE INDEX IF NOT EXISTS idx_paireddevices_authtoken ON PairedDevices(AuthToken);");
-                await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_pairingsessions_expires ON PairingSessions(ExpiresAt);");
-
-                // 字段平滑回填迁移保障 (StateUpdatedAt, MetaUpdatedAt, UpdatedAt)
-                try
-                {
-                    var wordCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(Words)"))
-                        .Select(c => c.name.ToLowerInvariant()).ToHashSet();
-                    if (!wordCols.Contains("stateupdatedat"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE Words ADD COLUMN StateUpdatedAt TEXT");
-                    }
-                    await _database.ExecuteAsync("UPDATE Words SET StateUpdatedAt = coalesce(LastReviewDate, CreatedAt, 631139040000000000) WHERE StateUpdatedAt IS NULL OR StateUpdatedAt = 0");
-
-                    if (!wordCols.Contains("metaupdatedat"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE Words ADD COLUMN MetaUpdatedAt TEXT");
-                    }
-                    await _database.ExecuteAsync("UPDATE Words SET MetaUpdatedAt = coalesce(CreatedAt, 631139040000000000) WHERE MetaUpdatedAt IS NULL OR MetaUpdatedAt = 0");
-
-                    var listCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(WordLists)"))
-                        .Select(c => c.name.ToLowerInvariant()).ToHashSet();
-                    if (!listCols.Contains("updatedat"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE WordLists ADD COLUMN UpdatedAt TEXT");
-                    }
-                    await _database.ExecuteAsync("UPDATE WordLists SET UpdatedAt = coalesce(CreatedAt, datetime('now', 'localtime')) WHERE UpdatedAt IS NULL");
-
-                    var logCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(ReviewLogs)"))
-                        .Select(c => c.name.ToLowerInvariant()).ToHashSet();
-                    if (!logCols.Contains("state"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN State INTEGER NOT NULL DEFAULT 0");
-                    }
-                    if (!logCols.Contains("elapseddays"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN ElapsedDays INTEGER NOT NULL DEFAULT 0");
-                    }
-                    if (!logCols.Contains("scheduleddays"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN ScheduledDays INTEGER NOT NULL DEFAULT 0");
-                    }
-
-                    var pairedCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(PairedDevices)"))
-                        .Select(c => c.name.ToLowerInvariant()).ToHashSet();
-                    if (!pairedCols.Contains("devicemodel"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE PairedDevices ADD COLUMN DeviceModel TEXT");
-                    }
-                    if (!pairedCols.Contains("customalias"))
-                    {
-                        await _database.ExecuteAsync("ALTER TABLE PairedDevices ADD COLUMN CustomAlias TEXT");
-                    }
-
-                    DateTime expireCutoff = DateTime.Now.AddDays(-90);
-                    await _database.Table<SyncTombstone>().DeleteAsync(t => t.DeletedAt < expireCutoff);
-                }
-                catch (Exception migEx)
-                {
-                    CrashLogger.LogException(migEx, "DatabaseService.InitializeAsync.Migration");
-                }
-
-                await EnsureSyncContentChangeTrackingAsync(_database);
-
-                _isInitialized = true;
+                await InitializeConnectionCoreAsync();
             }
             catch (Exception ex)
             {
@@ -289,6 +233,126 @@ namespace NihongoVocab.Services
             {
                 _dbLock.Release();
             }
+        }
+
+        private async Task InitializeConnectionCoreAsync()
+        {
+            _database = new SQLiteAsyncConnection(new SQLiteConnectionString(_dbPath, _openFlags, storeDateTimeAsTicks: true));
+
+            try
+            {
+                await _database.ExecuteScalarAsync<string>("PRAGMA journal_mode=WAL;");
+                await _database.ExecuteAsync("PRAGMA synchronous=NORMAL;");
+                await _database.ExecuteScalarAsync<int>("PRAGMA busy_timeout=5000;");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"PRAGMA WAL failed: {ex.Message}");
+            }
+
+            await _database.CreateTableAsync<Word>();
+            await _database.CreateTableAsync<WordList>();
+            await _database.CreateTableAsync<ReviewLog>();
+            await _database.CreateTableAsync<UserPreference>();
+            await _database.CreateTableAsync<SyncTombstone>();
+            await _database.CreateTableAsync<PairedDevice>();
+            await _database.CreateTableAsync<PairingSession>();
+
+            // 先恢复同步内容版本表和触发器，再执行会触发 DELETE/UPDATE 的兼容迁移。
+            // 旧备份可能在版本表被移除后仍保留这些触发器。若迁移清理先运行，
+            // 触发器会因为目标表不存在而中止整个数据库初始化。
+            await EnsureSyncContentChangeTrackingAsync(_database);
+
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_wordlistid ON Words(WordListId);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_state_nextrev ON Words(State, NextReviewDate);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_lower_text ON Words(lower(trim(Text)));");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_createdat ON Words(CreatedAt);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_study_scope ON Words(WordListId, State, Reps, NextReviewDate, LastReviewDate, CreatedAt, Id);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_stateupdatedat ON Words(StateUpdatedAt);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_words_metaupdatedat ON Words(MetaUpdatedAt);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_wordlists_lower_name ON WordLists(lower(trim(Name)));");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_wordlists_createdat ON WordLists(CreatedAt);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_reviewlogs_wordid_revdate ON ReviewLogs(WordId, ReviewDate);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_reviewlogs_revdate ON ReviewLogs(ReviewDate);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_tombstones_type_key ON SyncTombstones(EntityType, EntityKey);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_tombstones_deletedat ON SyncTombstones(DeletedAt);");
+            await _database.ExecuteAsync("CREATE UNIQUE INDEX IF NOT EXISTS idx_paireddevices_authtoken ON PairedDevices(AuthToken);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_pairingsessions_expires ON PairingSessions(ExpiresAt);");
+
+            // 字段平滑回填迁移保障 (StateUpdatedAt, MetaUpdatedAt, UpdatedAt)
+            try
+            {
+                var wordCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(Words)"))
+                    .Select(c => c.name.ToLowerInvariant()).ToHashSet();
+                if (!wordCols.Contains("stateupdatedat"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE Words ADD COLUMN StateUpdatedAt TEXT");
+                }
+                await _database.ExecuteAsync("UPDATE Words SET StateUpdatedAt = coalesce(LastReviewDate, CreatedAt, 631139040000000000) WHERE StateUpdatedAt IS NULL OR StateUpdatedAt = 0");
+
+                if (!wordCols.Contains("metaupdatedat"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE Words ADD COLUMN MetaUpdatedAt TEXT");
+                }
+                await _database.ExecuteAsync("UPDATE Words SET MetaUpdatedAt = coalesce(CreatedAt, 631139040000000000) WHERE MetaUpdatedAt IS NULL OR MetaUpdatedAt = 0");
+
+                var listCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(WordLists)"))
+                    .Select(c => c.name.ToLowerInvariant()).ToHashSet();
+                if (!listCols.Contains("updatedat"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE WordLists ADD COLUMN UpdatedAt TEXT");
+                }
+                await _database.ExecuteAsync(
+                    "UPDATE WordLists SET UpdatedAt = CASE WHEN typeof(CreatedAt) = 'integer' AND CreatedAt > 0 THEN CreatedAt ELSE ? END " +
+                    "WHERE UpdatedAt IS NULL OR UpdatedAt = '' OR UpdatedAt = 0 OR UpdatedAt LIKE '%-%'",
+                    DateTime.Now.Ticks);
+
+                var logCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(ReviewLogs)"))
+                    .Select(c => c.name.ToLowerInvariant()).ToHashSet();
+                if (!logCols.Contains("state"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN State INTEGER NOT NULL DEFAULT 0");
+                }
+                if (!logCols.Contains("elapseddays"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN ElapsedDays INTEGER NOT NULL DEFAULT 0");
+                }
+                if (!logCols.Contains("scheduleddays"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN ScheduledDays INTEGER NOT NULL DEFAULT 0");
+                }
+                if (!logCols.Contains("revisedat"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE ReviewLogs ADD COLUMN RevisedAt TEXT");
+                }
+
+                var pairedCols = (await _database.QueryAsync<TableColumnInfo>("PRAGMA table_info(PairedDevices)"))
+                    .Select(c => c.name.ToLowerInvariant()).ToHashSet();
+                if (!pairedCols.Contains("devicemodel"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE PairedDevices ADD COLUMN DeviceModel TEXT");
+                }
+                if (!pairedCols.Contains("customalias"))
+                {
+                    await _database.ExecuteAsync("ALTER TABLE PairedDevices ADD COLUMN CustomAlias TEXT");
+                }
+
+                DateTime expireCutoff = DateTime.Now.AddDays(-90);
+                await _database.Table<SyncTombstone>().DeleteAsync(t => t.DeletedAt < expireCutoff);
+            }
+            catch (Exception migEx)
+            {
+                CrashLogger.LogException(migEx, "DatabaseService.InitializeAsync.Migration");
+                throw new InvalidOperationException("Database schema migration failed; refusing to continue with an unverified schema.", migEx);
+            }
+
+            // 迁移可能刚刚补齐这些列，因此相关索引必须在迁移完成后创建。
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_wordlists_updatedat ON WordLists(UpdatedAt);");
+            await _database.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_reviewlogs_revisedat ON ReviewLogs(RevisedAt);");
+
+            await EnsureSyncContentChangeTrackingAsync(_database);
+
+            _isInitialized = true;
         }
 
         private static async Task EnsureSyncContentChangeTrackingAsync(SQLiteAsyncConnection database)
@@ -346,6 +410,29 @@ namespace NihongoVocab.Services
 
         #region 单词管理与事务写入
 
+        private static async Task<List<Word>> QueryWordsByIdsChunkedAsync(SQLiteAsyncConnection db, IEnumerable<int> ids)
+        {
+            var idList = ids.Distinct().ToList();
+            if (idList.Count == 0) return new List<Word>();
+            if (idList.Count <= 500)
+            {
+                string placeholders = string.Join(",", Enumerable.Repeat("?", idList.Count));
+                object[] args = idList.Cast<object>().ToArray();
+                return await db.QueryAsync<Word>($"SELECT * FROM Words WHERE Id IN ({placeholders})", args);
+            }
+
+            var results = new List<Word>(idList.Count);
+            for (int i = 0; i < idList.Count; i += 500)
+            {
+                int count = Math.Min(500, idList.Count - i);
+                var chunk = idList.GetRange(i, count);
+                string placeholders = string.Join(",", Enumerable.Repeat("?", count));
+                object[] args = chunk.Cast<object>().ToArray();
+                results.AddRange(await db.QueryAsync<Word>($"SELECT * FROM Words WHERE Id IN ({placeholders})", args));
+            }
+            return results;
+        }
+
         public async Task<ImportResult> AddWordsWithResultAsync(IEnumerable<string> words)
         {
             await EnsureInitializedAsync();
@@ -355,9 +442,8 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var existingWords = new HashSet<string>(
-                    (await _database!.Table<Word>().ToListAsync()).Select(w => w.Text),
-                    StringComparer.OrdinalIgnoreCase);
+                var existingTexts = await _database!.QueryScalarsAsync<string>("SELECT Text FROM Words");
+                var existingWords = new HashSet<string>(existingTexts, StringComparer.OrdinalIgnoreCase);
 
                 var toInsert = new List<Word>();
                 foreach (var w in words)
@@ -664,31 +750,46 @@ namespace NihongoVocab.Services
             NotifyDataChanged();
         }
 
+        public async Task<bool> RenameWordAsync(int wordId, string newText)
+        {
+            string text = newText.Trim();
+            if (text.Length == 0) return false;
+            bool changed = false;
+            await RunBatchInTransactionAsync(conn =>
+            {
+                var word = conn.Get<Word>(wordId);
+                if (word.Text == text || conn.QueryScalars<string>("SELECT Text FROM Words WHERE Id <> ?", wordId)
+                    .Any(value => string.Equals(value.Trim(), text, StringComparison.OrdinalIgnoreCase))) return;
+                string oldKey = word.Text.Trim().ToLowerInvariant();
+                string newKey = text.ToLowerInvariant();
+                DateTime revision = NextRevision(word.MetaUpdatedAt > word.StateUpdatedAt ? word.MetaUpdatedAt : word.StateUpdatedAt, DateTime.Now);
+                conn.Execute("UPDATE Words SET Text=?, MetaUpdatedAt=? WHERE Id=?", text, revision, wordId);
+                if (oldKey != newKey)
+                    SyncMergeEngine.UpsertTombstone(conn, "word", oldKey, revision);
+                conn.Table<SyncTombstone>().Delete(t => t.EntityType == "word" && t.EntityKey == newKey);
+                changed = true;
+            });
+            if (changed) NotifyDataChanged();
+            return changed;
+        }
+
         public async Task MoveWordsToListAsync(IEnumerable<int> wordIds, int? targetListId)
         {
             await EnsureInitializedAsync();
             await _dbLock.WaitAsync();
             try
             {
-                string? listName = null;
-                if (targetListId.HasValue)
-                {
-                    var targetList = await _database!.FindAsync<WordList>(targetListId.Value);
-                    listName = targetList?.Name;
-                }
-
-                var idSet = new HashSet<int>(wordIds);
-                var words = await _database!.Table<Word>().Where(w => idSet.Contains(w.Id)).ToListAsync();
-                DateTime now = DateTime.Now;
+                var ids = wordIds.Distinct().ToArray();
                 await _database!.RunInTransactionAsync(conn =>
                 {
-                    foreach (var w in words)
+                    if (targetListId.HasValue) _ = conn.Get<WordList>(targetListId.Value);
+                    DateTime now = DateTime.Now;
+                    foreach (int id in ids)
                     {
-                        w.WordListId = targetListId;
-                        w.IsInList = targetListId.HasValue;
-                        w.WordListName = listName;
-                        w.MetaUpdatedAt = now;
-                        conn.Update(w);
+                        var word = conn.Find<Word>(id);
+                        if (word == null || word.WordListId == targetListId) continue;
+                        conn.Execute("UPDATE Words SET WordListId=?, IsInList=?, MetaUpdatedAt=? WHERE Id=?",
+                            targetListId, targetListId.HasValue, NextRevision(word.MetaUpdatedAt, now), id);
                     }
                 });
             }
@@ -711,8 +812,7 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var idSet = new HashSet<int>(wordIds);
-                var words = await _database!.Table<Word>().Where(w => idSet.Contains(w.Id)).ToListAsync();
+                var words = await QueryWordsByIdsChunkedAsync(_database!, wordIds);
                 DateTime now = DateTime.Now;
 
                 await _database!.RunInTransactionAsync(conn =>
@@ -723,9 +823,14 @@ namespace NihongoVocab.Services
                         if (newState == WordLearningState.Mastered)
                         {
                             // 【已掌握】独立于 FSRS 算法之外：仅设置状态与免复习，不伪造或覆盖 Stability / LastReviewDate
+                            DateTime masteredStateTime = now;
+                            if (w.StateUpdatedAt != default && w.StateUpdatedAt.AddSeconds(2) > masteredStateTime)
+                            {
+                                masteredStateTime = w.StateUpdatedAt.AddSeconds(2);
+                            }
                             w.State = (int)WordLearningState.Mastered;
                             w.NextReviewDate = null;
-                            w.StateUpdatedAt = now;
+                            w.StateUpdatedAt = masteredStateTime;
                         }
                         else
                         {
@@ -744,6 +849,15 @@ namespace NihongoVocab.Services
                                 });
                                 conn.Delete(oldLog);
                             }
+                            DateTime effectiveStateTime = now;
+                            if (w.CreatedAt != default && w.CreatedAt.AddSeconds(3) > effectiveStateTime)
+                            {
+                                effectiveStateTime = w.CreatedAt.AddSeconds(3);
+                            }
+                            if (w.StateUpdatedAt != default && w.StateUpdatedAt.AddSeconds(2) > effectiveStateTime)
+                            {
+                                effectiveStateTime = w.StateUpdatedAt.AddSeconds(2);
+                            }
                             w.State = (int)WordLearningState.New;
                             w.Stability = 0;
                             w.Difficulty = 0;
@@ -751,7 +865,7 @@ namespace NihongoVocab.Services
                             w.Lapses = 0;
                             w.LastReviewDate = null;
                             w.NextReviewDate = null;
-                            w.StateUpdatedAt = now;
+                            w.StateUpdatedAt = effectiveStateTime;
                         }
                         conn.Update(w);
                     }
@@ -841,11 +955,8 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var idSet = new HashSet<int>(ids);
-                return await _database!.Table<Word>()
-                    .Where(w => idSet.Contains(w.Id))
-                    .OrderBy(w => w.CreatedAt)
-                    .ToListAsync();
+                var words = await QueryWordsByIdsChunkedAsync(_database!, ids);
+                return words.OrderBy(w => w.CreatedAt).ToList();
             }
             catch (Exception ex)
             {
@@ -859,218 +970,160 @@ namespace NihongoVocab.Services
         }
 
         public async Task<List<Word>> GetStudyQueueAsync(int? listId = null)
+            => (await GetStudySessionAsync(listId)).Queue;
+
+        // 队列与计数取自同一个逻辑日和数据库快照，撤销、跨日或切换范围都不依赖内存历史。
+        internal async Task<(List<Word> Queue, List<WordList> Lists, int Remembered, int Forgotten, bool Empty)>
+            GetStudySessionAsync(int? listId, bool fallbackToAll = false)
         {
-            await EnsureInitializedAsync();
-            await _dbLock.WaitAsync();
-            try
+            var lists = new List<WordList>();
+            var queue = new List<Word>();
+            int remembered = 0, forgotten = 0;
+            bool empty = false;
+            await RunBatchInTransactionAsync(conn =>
             {
-                var query = _database!.Table<Word>();
-                if (listId.HasValue)
-                {
-                    query = query.Where(w => w.WordListId == listId.Value);
-                }
+                lists = conn.Table<WordList>().OrderByDescending(l => l.CreatedAt).ToList();
+                if (fallbackToAll && !lists.Any(l => l.Id == listId)) listId = null;
+                var (start, end) = FsrsEngine.GetLogicalDayRange(DateTime.Now);
+                long dueEnd = FsrsEngine.GetLogicalDate(start).AddDays(1).AddTicks(-1).Ticks;
+                empty = conn.ExecuteScalar<int>("SELECT EXISTS(SELECT 1 FROM Words)") == 0;
+                queue = conn.Query<Word>(
+                    "SELECT * FROM Words WHERE State <> ? AND (? IS NULL OR WordListId = ?) " +
+                    "AND (LastReviewDate IS NULL OR LastReviewDate < ?) " +
+                    "AND (Reps = 0 OR NextReviewDate IS NULL OR NextReviewDate <= ?) " +
+                    "ORDER BY CASE WHEN Reps = 0 THEN 0 ELSE 1 END, NextReviewDate, CreatedAt, Id",
+                    (int)WordLearningState.Mastered, listId, listId, start.Ticks, dueEnd);
+                var ratingCounts = conn.Query<RatingCountRow>(
+                    "SELECT COALESCE(SUM(CASE WHEN r.Rating = 3 THEN 1 ELSE 0 END), 0) AS Remembered, " +
+                    "COALESCE(SUM(CASE WHEN r.Rating = 1 THEN 1 ELSE 0 END), 0) AS Forgotten " +
+                    "FROM ReviewLogs r JOIN Words w ON w.Id = r.WordId " +
+                    "WHERE r.ReviewDate BETWEEN ? AND ? AND (? IS NULL OR w.WordListId = ?)",
+                    start.Ticks, end.Ticks, listId, listId).FirstOrDefault();
+                remembered = ratingCounts?.Remembered ?? 0;
+                forgotten = ratingCounts?.Forgotten ?? 0;
+            });
+            return (queue, lists, remembered, forgotten, empty);
+        }
 
-                // 严格排除已掌握（Mastered）单词：已掌握词彻底终结复习周期，不参与任何日常复习
-                query = query.Where(w => w.State != (int)WordLearningState.Mastered);
+        // Android 以毫秒为精度存储版本，同一毫秒内的连续操作也必须可排序。
+        private static DateTime NextRevision(DateTime previous, DateTime now)
+            => now.Ticks / TimeSpan.TicksPerMillisecond > previous.Ticks / TimeSpan.TicksPerMillisecond
+                ? now : previous.AddMilliseconds(1);
 
-                var allCandidates = await query.ToListAsync();
-                DateTime logicalToday = FsrsEngine.GetLogicalToday();
-                DateTime logicalTodayEnd = logicalToday.AddDays(1).AddTicks(-1);
-
-                // 待学习/复习队列规则：
-                // 1. 从未学习过的新词（Reps == 0）且当前逻辑日未复习
-                // 2. 到期需要复习的词（NextReviewDate 为空或 <= logicalTodayEnd），并且严格排除当前逻辑日已经复习过的词，彻底杜绝同一逻辑日之内重复学习！
-                var queue = allCandidates
-                    .Where(w => (!w.LastReviewDate.HasValue || FsrsEngine.GetLogicalDate(w.LastReviewDate.Value) < logicalToday) &&
-                                (w.Reps == 0 || !w.NextReviewDate.HasValue || w.NextReviewDate.Value <= logicalTodayEnd))
-                    .OrderBy(w => w.Reps == 0 ? 0 : 1)
-                    .ThenBy(w => w.NextReviewDate ?? DateTime.MinValue)
-                    .ThenBy(w => w.CreatedAt)
-                    .ToList();
-
-                // 决不回退取全部词汇：学完就是学完，返回空集合以展示今日复习已全部完成
-                return queue;
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.GetStudyQueueAsync");
-                return new List<Word>();
-            }
-            finally
-            {
-                _dbLock.Release();
-            }
+        private static void SaveLearningState(SQLiteConnection conn, Word word)
+        {
+            if (conn.Execute("UPDATE Words SET State=?, Stability=?, Difficulty=?, Reps=?, Lapses=?, " +
+                "LastReviewDate=?, NextReviewDate=?, StateUpdatedAt=? WHERE Id=?",
+                word.State, word.Stability, word.Difficulty, word.Reps, word.Lapses, word.LastReviewDate,
+                word.NextReviewDate, word.StateUpdatedAt, word.Id) != 1)
+                throw new InvalidOperationException("Word is no longer available.");
         }
 
         public async Task UpdateWordFSRSAsync(Word word, int rating, DateTime now)
         {
-            await EnsureInitializedAsync();
-            await _dbLock.WaitAsync();
-            try
+            var saved = await ReviewByIdAsync(word.Id, rating, now, requireDue: false);
+            if (saved == null) throw new InvalidOperationException("Word is no longer available.");
+            // 兼容调用方持有的模型，提交失败时不修改它。
+            word.State = saved.State;
+            word.Stability = saved.Stability;
+            word.Difficulty = saved.Difficulty;
+            word.Reps = saved.Reps;
+            word.Lapses = saved.Lapses;
+            word.LastReviewDate = saved.LastReviewDate;
+            word.NextReviewDate = saved.NextReviewDate;
+            word.StateUpdatedAt = saved.StateUpdatedAt;
+        }
+
+        public async Task<bool> ReviewDueWordAsync(int wordId, int rating, DateTime now, int? listId = null)
+            => await ReviewByIdAsync(wordId, rating, now, requireDue: true, listId) != null;
+
+        private async Task<Word?> ReviewByIdAsync(int wordId, int rating, DateTime now, bool requireDue, int? listId = null)
+        {
+            Word? saved = null;
+            await RunBatchInTransactionAsync(conn =>
             {
+                var word = conn.Find<Word>(wordId);
+                if (word == null || (requireDue && (!word.IsDue || (listId.HasValue && word.WordListId != listId)))) return;
                 DateTime localNow = now.Kind == DateTimeKind.Utc ? now.ToLocalTime() : now;
                 var (dayStart, dayEnd) = FsrsEngine.GetLogicalDayRange(localNow);
-
-                var wordLogs = (await _database!.Table<ReviewLog>()
-                    .Where(l => l.WordId == word.Id)
-                    .ToListAsync())
-                    .OrderBy(l => l.ReviewDate)
-                    .ThenBy(l => l.Id)
-                    .ToList();
-
-                var sameDayLog = wordLogs.LastOrDefault(l =>
+                var sameDay = conn.Table<ReviewLog>()
+                    .Where(l => l.WordId == wordId && l.ReviewDate >= dayStart && l.ReviewDate <= dayEnd)
+                    .OrderByDescending(l => l.ReviewDate).FirstOrDefault();
+                var revision = NextRevision(word.StateUpdatedAt, localNow);
+                if (sameDay != null)
                 {
-                    DateTime d = l.ReviewDate.Kind == DateTimeKind.Utc ? l.ReviewDate.ToLocalTime() : l.ReviewDate;
-                    return d >= dayStart && d <= dayEnd;
-                });
-
-                if (sameDayLog != null)
-                {
-                    // 同日幂等防重：同一逻辑日内对同一单词重复提交复习时，基于当日首次打卡前的状态原地重算并更新该日志，绝不重复追加日志或虚增 Reps
-                    var priorLogs = wordLogs.Where(l =>
-                    {
-                        DateTime d = l.ReviewDate.Kind == DateTimeKind.Utc ? l.ReviewDate.ToLocalTime() : l.ReviewDate;
-                        return d < dayStart && l.Id != sameDayLog.Id;
-                    }).ToList();
-
-                    int preReps = priorLogs.Count;
-                    int preLapses = priorLogs.Count(l => l.Rating == 1);
-                    var prevLog = priorLogs.LastOrDefault();
-
-                    double preS = preReps > 0
-                        ? (sameDayLog.StabilityBefore > 0 ? sameDayLog.StabilityBefore : (prevLog?.StabilityAfter ?? 0.0))
-                        : 0.0;
-                    double preD = preReps > 0
-                        ? (sameDayLog.DifficultyBefore > 0 ? sameDayLog.DifficultyBefore : (prevLog?.DifficultyAfter ?? 0.0))
-                        : 0.0;
-                    DateTime? preLastRev = prevLog?.ReviewDate;
-                    int preState = preReps == 0
-                        ? (int)WordLearningState.New
-                        : ((preReps < 2 || (prevLog != null && prevLog.Rating == 1))
-                            ? (int)WordLearningState.Learning
-                            : (int)WordLearningState.Review);
-
-                    var preWord = new Word
-                    {
-                        Id = word.Id,
-                        Text = word.Text,
-                        CreatedAt = word.CreatedAt,
-                        State = preState,
-                        Stability = preS,
-                        Difficulty = preD,
-                        Reps = preReps,
-                        Lapses = preLapses,
-                        LastReviewDate = preLastRev
-                    };
-
-                    int elapsedDays = preReps == 0
-                        ? 0
-                        : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(preLastRev ?? word.CreatedAt, localNow));
-                    var (newS, newD, nextReview) = FsrsEngine.Review(preWord, rating, localNow);
-                    int scheduledDays = Math.Max(1, (int)Math.Round((nextReview.Date - FsrsEngine.GetLogicalDate(localNow)).TotalDays));
-
-                    word.Stability = newS;
-                    word.Difficulty = newD;
-                    word.LastReviewDate = localNow;
-                    word.Reps = preReps + 1;
-                    word.Lapses = preLapses + (rating == 1 ? 1 : 0);
-
-                    if (word.State == (int)WordLearningState.Mastered)
-                    {
-                        word.NextReviewDate = null;
-                    }
-                    else
-                    {
-                        word.NextReviewDate = nextReview;
-                        word.State = (rating == 1 || word.Reps < 2)
-                            ? (int)WordLearningState.Learning
-                            : (int)WordLearningState.Review;
-                    }
-
-                    word.StateUpdatedAt = localNow;
-                    await _database!.UpdateAsync(word);
-
-                    sameDayLog.Rating = rating;
-                    sameDayLog.StabilityBefore = preS;
-                    sameDayLog.StabilityAfter = newS;
-                    sameDayLog.DifficultyBefore = preD;
-                    sameDayLog.DifficultyAfter = newD;
-                    sameDayLog.State = preState;
-                    sameDayLog.ElapsedDays = elapsedDays;
-                    sameDayLog.ScheduledDays = scheduledDays;
-                    await _database!.UpdateAsync(sameDayLog);
+                    if (requireDue) return;
+                    if (sameDay.Rating != rating) ChangeRating(conn, word, sameDay, rating, revision);
                 }
                 else
                 {
-                    int prevState = word.State;
-                    double oldS = word.Stability;
-                    double oldD = word.Difficulty;
-                    int elapsedDays = word.Reps == 0
-                        ? 0
-                        : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(word.LastReviewDate ?? word.CreatedAt, localNow));
+                    AddReview(conn, word, rating, localNow, revision);
+                }
+                saved = word;
+            });
+            if (saved != null) NotifyDataChanged();
+            return saved;
+        }
 
-                    var (newS, newD, nextReview) = FsrsEngine.Review(word, rating, localNow);
-                    int scheduledDays = Math.Max(1, (int)Math.Round((nextReview.Date - FsrsEngine.GetLogicalDate(localNow)).TotalDays));
+        private static void AddReview(SQLiteConnection conn, Word word, int rating, DateTime localNow, DateTime revision)
+        {
+            int prevState = word.State;
+            double oldS = word.Stability;
+            double oldD = word.Difficulty;
+            int elapsedDays = word.Reps == 0
+                ? 0
+                : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(word.LastReviewDate ?? word.CreatedAt, localNow));
 
-                    word.Stability = newS;
-                    word.Difficulty = newD;
-                    word.LastReviewDate = localNow;
-                    bool isFirstTime = word.Reps == 0;
-                    word.Reps += 1;
+            var (newS, newD, nextReview) = FsrsEngine.Review(word, rating, localNow);
+            int scheduledDays = Math.Max(1, (int)Math.Round((nextReview.Date - FsrsEngine.GetLogicalDate(localNow)).TotalDays));
 
-                    if (rating == 1)
-                    {
-                        word.Lapses += 1;
-                    }
+            word.Stability = newS;
+            word.Difficulty = newD;
+            word.LastReviewDate = localNow;
+            bool isFirstTime = word.Reps == 0;
+            word.Reps += 1;
 
-                    if (word.State == (int)WordLearningState.Mastered)
-                    {
-                        // 用户已手动指定为【已掌握】，保持独立分类且免除下次复习排期
-                        word.NextReviewDate = null;
-                    }
-                    else
-                    {
-                        word.NextReviewDate = nextReview;
-                        if (rating == 1 || isFirstTime || word.Reps < 2)
-                        {
-                            word.State = (int)WordLearningState.Learning;
-                        }
-                        else
-                        {
-                            word.State = (int)WordLearningState.Review;
-                        }
-                    }
+            if (rating == 1)
+            {
+                word.Lapses += 1;
+            }
 
-                    word.StateUpdatedAt = localNow;
-                    await _database!.UpdateAsync(word);
-
-                    var log = new ReviewLog
-                    {
-                        WordId = word.Id,
-                        Rating = rating,
-                        ReviewDate = localNow,
-                        StabilityBefore = oldS,
-                        StabilityAfter = newS,
-                        DifficultyBefore = oldD,
-                        DifficultyAfter = newD,
-                        State = prevState,
-                        ElapsedDays = elapsedDays,
-                        ScheduledDays = scheduledDays
-                    };
-                    await _database!.InsertAsync(log);
+            if (word.State == (int)WordLearningState.Mastered)
+            {
+                // 用户已手动指定为【已掌握】，保持独立分类且免除下次复习排期
+                word.NextReviewDate = null;
+            }
+            else
+            {
+                word.NextReviewDate = nextReview;
+                if (rating == 1 || isFirstTime || word.Reps < 2)
+                {
+                    word.State = (int)WordLearningState.Learning;
+                }
+                else
+                {
+                    word.State = (int)WordLearningState.Review;
                 }
             }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.UpdateWordFSRSAsync");
-                throw;
-            }
-            finally
-            {
-                _dbLock.Release();
-            }
 
-            NotifyDataChanged();
+            word.StateUpdatedAt = revision;
+            SaveLearningState(conn, word);
+
+            var log = new ReviewLog
+            {
+                WordId = word.Id,
+                Rating = rating,
+                ReviewDate = localNow,
+                RevisedAt = revision,
+                StabilityBefore = oldS,
+                StabilityAfter = newS,
+                DifficultyBefore = oldD,
+                DifficultyAfter = newD,
+                State = prevState,
+                ElapsedDays = elapsedDays,
+                ScheduledDays = scheduledDays
+            };
+            conn.Insert(log);
         }
 
         #endregion
@@ -1082,30 +1135,50 @@ namespace NihongoVocab.Services
         public async Task<WordList> CreateWordListAsync(string name, IEnumerable<int> wordIds)
         {
             await EnsureInitializedAsync();
-            var idList = wordIds.ToList();
+            string cleanName = string.IsNullOrWhiteSpace(name) ? name : name.Trim();
+            var idList = wordIds.Distinct().ToList();
             WordList? createdList = null;
 
             await _dbLock.WaitAsync();
             try
             {
                 // 新建词单时撤销历史删除墓碑，防止被对端旧墓碑删除
-                await RemoveTombstoneInternalAsync("word_list", name.Trim().ToLowerInvariant());
+                await RemoveTombstoneInternalAsync("word_list", cleanName.ToLowerInvariant());
 
-                // 防重兜底保险：如果5秒内已有同名新词单被创建，直接复用，防止任何重入并发导致生成多个词单
-                var recentThreshold = DateTime.Now.AddSeconds(-5);
-                var existing = await _database!.Table<WordList>()
-                    .Where(l => l.Name == name && l.CreatedAt >= recentThreshold)
-                    .FirstOrDefaultAsync();
+                // 大小写不敏感查重：若已存在同名词单则直接复用，并按需将新选中词汇归入该词单
+                var existing = (await _database!.QueryAsync<WordList>(
+                    "SELECT * FROM WordLists WHERE lower(trim(Name)) = lower(?) LIMIT 1", cleanName))
+                    .FirstOrDefault();
 
                 if (existing != null)
                 {
-                    CrashLogger.LogInfo($"CreateWordListAsync: duplicate creation prevented for '{name}' (ID={existing.Id})");
+                    if (idList.Count > 0)
+                    {
+                        var targetWords = await QueryWordsByIdsChunkedAsync(_database!, idList);
+                        DateTime now = DateTime.Now;
+                        await _database!.RunInTransactionAsync(conn =>
+                        {
+                            foreach (var w in targetWords)
+                            {
+                                w.IsInList = true;
+                                w.WordListId = existing.Id;
+                                w.WordListName = existing.Name;
+                                w.MetaUpdatedAt = now;
+                                conn.Update(w);
+                            }
+                            existing.UpdatedAt = now;
+                            conn.Update(existing);
+                        });
+                        existing.WordCount = await _database!.Table<Word>().Where(w => w.WordListId == existing.Id).CountAsync();
+                        createdList = existing;
+                    }
+                    CrashLogger.LogInfo($"CreateWordListAsync: reused existing list '{existing.Name}' (ID={existing.Id})");
                     return existing;
                 }
 
                 var list = new WordList
                 {
-                    Name = name,
+                    Name = cleanName,
                     CreatedAt = DateTime.Now,
                     UpdatedAt = DateTime.Now,
                     WordCount = idList.Count
@@ -1115,24 +1188,22 @@ namespace NihongoVocab.Services
 
                 if (idList.Count > 0)
                 {
+                    var targetWords = await QueryWordsByIdsChunkedAsync(_database!, idList);
+                    DateTime now = DateTime.Now;
                     await _database!.RunInTransactionAsync(conn =>
                     {
-                        foreach (var id in idList)
+                        foreach (var w in targetWords)
                         {
-                            var w = conn.Find<Word>(id);
-                            if (w != null)
-                            {
-                                w.IsInList = true;
-                                w.WordListId = list.Id;
-                                w.WordListName = list.Name;
-                                w.MetaUpdatedAt = DateTime.Now;
-                                conn.Update(w);
-                            }
+                            w.IsInList = true;
+                            w.WordListId = list.Id;
+                            w.WordListName = list.Name;
+                            w.MetaUpdatedAt = now;
+                            conn.Update(w);
                         }
                     });
                 }
 
-                CrashLogger.LogInfo($"CreateWordListAsync: created list '{name}' (ID={list.Id}) with {idList.Count} words");
+                CrashLogger.LogInfo($"CreateWordListAsync: created list '{cleanName}' (ID={list.Id}) with {idList.Count} words");
                 createdList = list;
                 return list;
             }
@@ -1157,40 +1228,28 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var lists = await _database!.Table<WordList>().OrderByDescending(l => l.CreatedAt).ToListAsync();
-                if (lists.Count == 0) return lists;
-
-                var allWords = await _database!.Table<Word>().ToListAsync();
                 DateTime logicalToday = FsrsEngine.GetLogicalToday();
                 DateTime logicalTodayEnd = logicalToday.AddDays(1).AddTicks(-1);
+                var rows = await _database!.QueryAsync<WordListSummaryRow>(
+                    "SELECT l.Id, l.Name, l.CreatedAt, l.UpdatedAt, COUNT(w.Id) AS WordCount, " +
+                    "COALESCE(SUM(CASE WHEN w.State <> ? " +
+                    "AND (w.LastReviewDate IS NULL OR w.LastReviewDate < ?) " +
+                    "AND (w.Reps = 0 OR w.NextReviewDate IS NULL OR w.NextReviewDate <= ?) " +
+                    "THEN 1 ELSE 0 END), 0) AS UnreviewedCount " +
+                    "FROM WordLists l LEFT JOIN Words w ON w.WordListId = l.Id " +
+                    "GROUP BY l.Id, l.Name, l.CreatedAt, l.UpdatedAt " +
+                    "ORDER BY l.CreatedAt DESC",
+                    (int)WordLearningState.Mastered, logicalToday.Ticks, logicalTodayEnd.Ticks);
 
-                var statsByListId = new Dictionary<int, (int Total, int Unreviewed)>(lists.Count);
-                foreach (var w in allWords)
+                return rows.Select(r => new WordList
                 {
-                    if (!w.WordListId.HasValue) continue;
-                    int lid = w.WordListId.Value;
-                    statsByListId.TryGetValue(lid, out var cur);
-                    bool isDue = w.State != (int)WordLearningState.Mastered &&
-                                 (!w.LastReviewDate.HasValue || FsrsEngine.GetLogicalDate(w.LastReviewDate.Value) < logicalToday) &&
-                                 (w.Reps == 0 || !w.NextReviewDate.HasValue || w.NextReviewDate.Value <= logicalTodayEnd);
-                    statsByListId[lid] = (cur.Total + 1, cur.Unreviewed + (isDue ? 1 : 0));
-                }
-
-                foreach (var l in lists)
-                {
-                    if (statsByListId.TryGetValue(l.Id, out var st))
-                    {
-                        l.WordCount = st.Total;
-                        l.UnreviewedCount = st.Unreviewed;
-                    }
-                    else
-                    {
-                        l.WordCount = 0;
-                        l.UnreviewedCount = 0;
-                    }
-                }
-
-                return lists;
+                    Id = r.Id,
+                    Name = r.Name,
+                    CreatedAt = r.CreatedAt,
+                    UpdatedAt = r.UpdatedAt,
+                    WordCount = r.WordCount,
+                    UnreviewedCount = r.UnreviewedCount
+                }).ToList();
             }
             catch (Exception ex)
             {
@@ -1213,17 +1272,17 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var words = await _database!.Table<Word>().ToListAsync();
-                var logs = await _database!.Table<ReviewLog>().ToListAsync();
-
-                var wordDict = words.ToDictionary(w => w.Id, w => w.Text);
+                var words = await _database!.QueryAsync<CalendarWordRow>(
+                    "SELECT Id, Text, CreatedAt FROM Words");
+                var logs = await _database!.QueryAsync<CalendarReviewRow>(
+                    "SELECT r.ReviewDate, w.Text AS Text FROM ReviewLogs r " +
+                    "JOIN Words w ON w.Id = r.WordId");
 
                 var imported = words.GroupBy(w => FsrsEngine.GetLogicalDate(w.CreatedAt))
                                     .ToDictionary(g => g.Key, g => g.Select(w => w.Text).ToList());
 
                 var studied = logs.GroupBy(l => FsrsEngine.GetLogicalDate(l.ReviewDate))
-                                  .ToDictionary(g => g.Key, g => g.Where(l => wordDict.ContainsKey(l.WordId))
-                                                                 .Select(l => wordDict[l.WordId])
+                                  .ToDictionary(g => g.Key, g => g.Select(l => l.Text)
                                                                  .Distinct()
                                                                  .ToList());
 
@@ -1262,9 +1321,7 @@ namespace NihongoVocab.Services
                 var reviewedWordsMap = new Dictionary<int, Word>();
                 if (reviewedWordIds.Count > 0)
                 {
-                    var reviewedWords = await _database!.Table<Word>()
-                        .Where(w => reviewedWordIds.Contains(w.Id))
-                        .ToListAsync();
+                    var reviewedWords = await QueryWordsByIdsChunkedAsync(_database!, reviewedWordIds);
                     reviewedWordsMap = reviewedWords.ToDictionary(w => w.Id);
                 }
 
@@ -1403,18 +1460,37 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var query = _database!.Table<Word>();
-                if (wordListId.HasValue)
+                string fsrsPredicate = state switch
                 {
-                    query = query.Where(w => w.WordListId == wordListId.Value);
-                }
-                var all = await query.ToListAsync();
+                    (int)FsrsScheduleState.New =>
+                        "State <> ? AND (State = ? OR Reps = 0)",
+                    (int)FsrsScheduleState.Learning =>
+                        "State <> ? AND State <> ? AND State <> ? AND Reps > 0 AND NOT (Lapses > 0 AND Reps >= 2)",
+                    (int)FsrsScheduleState.Review =>
+                        "State <> ? AND State = ? AND Reps > 0",
+                    (int)FsrsScheduleState.Relearning =>
+                        "State <> ? AND State <> ? AND State <> ? AND Lapses > 0 AND Reps >= 2",
+                    _ => "1 = 0"
+                };
 
-                // 排除已掌握独立分类，依据 FSRS 4 态统一调度算法严格过滤
-                var targetFsrs = (FsrsScheduleState)state;
-                return all.Where(w => w.State != (int)WordLearningState.Mastered && w.FsrsState == targetFsrs)
-                          .OrderBy(w => w.Text)
-                          .ToList();
+                var args = new List<object>();
+                if (state == (int)FsrsScheduleState.New)
+                    args.AddRange(new object[] { (int)WordLearningState.Mastered, (int)WordLearningState.New });
+                else if (state == (int)FsrsScheduleState.Learning || state == (int)FsrsScheduleState.Relearning)
+                    args.AddRange(new object[]
+                    {
+                        (int)WordLearningState.Mastered,
+                        (int)WordLearningState.New,
+                        (int)WordLearningState.Review
+                    });
+                else if (state == (int)FsrsScheduleState.Review)
+                    args.AddRange(new object[] { (int)WordLearningState.Mastered, (int)WordLearningState.Review });
+
+                string listPredicate = wordListId.HasValue ? " AND WordListId = ?" : string.Empty;
+                if (wordListId.HasValue) args.Add(wordListId.Value);
+                return await _database!.QueryAsync<Word>(
+                    $"SELECT * FROM Words WHERE {fsrsPredicate}{listPredicate} ORDER BY Text",
+                    args.ToArray());
             }
             catch (Exception ex)
             {
@@ -1441,9 +1517,6 @@ namespace NihongoVocab.Services
                 }
 
                 var words = await query.ToListAsync();
-                var allLogs = await _database!.Table<ReviewLog>().ToListAsync();
-
-                HashSet<int>? wordIds = wordListId.HasValue ? new HashSet<int>(words.Select(w => w.Id)) : null;
 
                 var importDaysSet = new HashSet<DateTime>();
                 int newCount = 0, learningCount = 0, reviewCount = 0, masteredCount = 0;
@@ -1486,12 +1559,16 @@ namespace NihongoVocab.Services
                 }
 
                 var studyDaysSet = new HashSet<DateTime>();
-                foreach (var l in allLogs)
+                var reviewDates = wordListId.HasValue
+                    ? await _database!.QueryAsync<ReviewDateRow>(
+                        "SELECT DISTINCT r.ReviewDate FROM ReviewLogs r " +
+                        "JOIN Words w ON w.Id = r.WordId WHERE w.WordListId = ?",
+                        wordListId.Value)
+                    : await _database!.QueryAsync<ReviewDateRow>(
+                        "SELECT DISTINCT ReviewDate FROM ReviewLogs");
+                foreach (var review in reviewDates)
                 {
-                    if (wordIds == null || wordIds.Contains(l.WordId))
-                    {
-                        studyDaysSet.Add(FsrsEngine.GetLogicalDate(l.ReviewDate));
-                    }
+                    studyDaysSet.Add(FsrsEngine.GetLogicalDate(review.ReviewDate));
                 }
 
                 return new DashboardStats
@@ -1572,8 +1649,7 @@ namespace NihongoVocab.Services
                 if (logs.Count == 0) return new List<TodayReviewItem>();
 
                 var wordIds = logs.Select(l => l.WordId).Distinct().ToList();
-                var idSet = new HashSet<int>(wordIds);
-                var words = (await _database!.Table<Word>().Where(w => idSet.Contains(w.Id)).ToListAsync())
+                var words = (await QueryWordsByIdsChunkedAsync(_database!, wordIds))
                     .ToDictionary(w => w.Id, w => w.Text);
 
                 var result = new List<TodayReviewItem>();
@@ -1603,301 +1679,266 @@ namespace NihongoVocab.Services
 
         public async Task ChangeTodayReviewRatingAsync(int logId, int newRating)
         {
-            await EnsureInitializedAsync();
-            await _dbLock.WaitAsync();
-            try
+            bool changed = false;
+            await RunBatchInTransactionAsync(conn =>
             {
-                var log = await _database!.FindAsync<ReviewLog>(logId);
+                var log = conn.Find<ReviewLog>(logId);
+                if (log == null || log.Rating == newRating) return;
+                var word = conn.Get<Word>(log.WordId);
+                ChangeRating(conn, word, log, newRating, NextRevision(word.StateUpdatedAt, DateTime.Now));
+                changed = true;
+            });
+            if (changed) NotifyDataChanged();
+        }
+
+        private static void ChangeRating(SQLiteConnection conn, Word word, ReviewLog log, int newRating, DateTime revision)
+        {
+            var allWordLogs = conn.Table<ReviewLog>()
+                .Where(l => l.WordId == word.Id)
+                .ToList()
+                .OrderBy(l => l.ReviewDate)
+                .ThenBy(l => l.Id)
+                .ToList();
+
+            var priorLogs = allWordLogs
+                .Where(l => l.Id != log.Id && (l.ReviewDate < log.ReviewDate || (l.ReviewDate == log.ReviewDate && l.Id < log.Id)))
+                .ToList();
+            var subsequentLogs = allWordLogs
+                .Where(l => l.Id != log.Id && (l.ReviewDate > log.ReviewDate || (l.ReviewDate == log.ReviewDate && l.Id > log.Id)))
+                .ToList();
+
+            var previousLog = priorLogs.LastOrDefault();
+            int preReps = priorLogs.Count;
+            int preLapses = priorLogs.Count(l => l.Rating == 1);
+
+            double preStability = 0.0;
+            double preDifficulty = 0.0;
+            DateTime? preLastReviewDate = null;
+
+            if (preReps > 0)
+            {
+                preStability = log.StabilityBefore > 0
+                    ? log.StabilityBefore
+                    : (previousLog != null && previousLog.StabilityAfter > 0 ? previousLog.StabilityAfter : word.Stability);
+                preDifficulty = log.DifficultyBefore > 0
+                    ? log.DifficultyBefore
+                    : (previousLog != null && previousLog.DifficultyAfter > 0 ? previousLog.DifficultyAfter : word.Difficulty);
+                preLastReviewDate = previousLog != null
+                    ? previousLog.ReviewDate
+                    : log.ReviewDate.AddDays(-Math.Max(1.0, preStability));
+            }
+
+            int preState = preReps == 0
+                ? (int)WordLearningState.New
+                : ((preReps < 2 || (previousLog != null && previousLog.Rating == 1))
+                    ? (int)WordLearningState.Learning
+                    : (int)WordLearningState.Review);
+
+            var simWord = new Word
+            {
+                Id = word.Id,
+                Text = word.Text,
+                CreatedAt = word.CreatedAt,
+                State = preState,
+                Stability = preStability,
+                Difficulty = preDifficulty,
+                Reps = preReps,
+                Lapses = preLapses,
+                LastReviewDate = preLastReviewDate
+            };
+
+            int elapsedDays = preReps == 0
+                ? 0
+                : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(preLastReviewDate ?? word.CreatedAt, log.ReviewDate));
+            var (newS, newD, nextReview) = FsrsEngine.Review(simWord, newRating, log.ReviewDate);
+            int scheduledDays = Math.Max(1, (int)Math.Round((nextReview.Date - FsrsEngine.GetLogicalDate(log.ReviewDate)).TotalDays));
+
+            log.Rating = newRating;
+            log.RevisedAt = revision;
+            log.StabilityBefore = preStability;
+            log.DifficultyBefore = preDifficulty;
+            log.StabilityAfter = newS;
+            log.DifficultyAfter = newD;
+            log.State = preState;
+            log.ElapsedDays = elapsedDays;
+            log.ScheduledDays = scheduledDays;
+            conn.Update(log);
+
+            simWord.Stability = newS;
+            simWord.Difficulty = newD;
+            simWord.LastReviewDate = log.ReviewDate;
+            simWord.NextReviewDate = nextReview;
+            simWord.Reps = preReps + 1;
+            simWord.Lapses = preLapses + (newRating == 1 ? 1 : 0);
+            simWord.State = (newRating == 1 || simWord.Reps < 2)
+                ? (int)WordLearningState.Learning
+                : (int)WordLearningState.Review;
+
+            foreach (var subLog in subsequentLogs)
+            {
+                int subPreState = simWord.State;
+                double subPreS = simWord.Stability;
+                double subPreD = simWord.Difficulty;
+                int subElapsed = (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(simWord.LastReviewDate ?? word.CreatedAt, subLog.ReviewDate));
+                var (subS, subD, subNext) = FsrsEngine.Review(simWord, subLog.Rating, subLog.ReviewDate);
+                int subSched = Math.Max(1, (int)Math.Round((subNext.Date - FsrsEngine.GetLogicalDate(subLog.ReviewDate)).TotalDays));
+
+                subLog.StabilityBefore = subPreS;
+                subLog.DifficultyBefore = subPreD;
+                subLog.StabilityAfter = subS;
+                subLog.DifficultyAfter = subD;
+                subLog.State = subPreState;
+                subLog.ElapsedDays = subElapsed;
+                subLog.ScheduledDays = subSched;
+                conn.Update(subLog);
+
+                simWord.Stability = subS;
+                simWord.Difficulty = subD;
+                simWord.LastReviewDate = subLog.ReviewDate;
+                simWord.NextReviewDate = subNext;
+                simWord.Reps += 1;
+                if (subLog.Rating == 1) simWord.Lapses += 1;
+                simWord.State = (subLog.Rating == 1 || simWord.Reps < 2)
+                    ? (int)WordLearningState.Learning
+                    : (int)WordLearningState.Review;
+            }
+
+            word.Stability = simWord.Stability;
+            word.Difficulty = simWord.Difficulty;
+            word.LastReviewDate = simWord.LastReviewDate;
+            word.Reps = simWord.Reps;
+            word.Lapses = simWord.Lapses;
+
+            if (word.State == (int)WordLearningState.Mastered)
+            {
+                // 【已掌握】为独立分类，改判复习仅更新底层 FSRS 科学参数，业务状态恒为 Mastered 且免排期
+                word.NextReviewDate = null;
+            }
+            else
+            {
+                word.State = simWord.State;
+                word.NextReviewDate = simWord.NextReviewDate;
+            }
+
+            word.StateUpdatedAt = revision;
+            SaveLearningState(conn, word);
+        }
+
+        public async Task RevertTodayReviewAsync(int logId, bool isSyncRevert = false)
+        {
+            bool changed = false;
+            await RunBatchInTransactionAsync(conn =>
+            {
+                var log = conn.Find<ReviewLog>(logId);
                 if (log == null) return;
+                var word = conn.Get<Word>(log.WordId);
+                var revision = NextRevision(word.StateUpdatedAt, DateTime.Now);
+                conn.Delete<ReviewLog>(logId);
+                var remainingLogs = conn.Table<ReviewLog>()
+                    .Where(l => l.WordId == word.Id)
+                    .ToList()
+                    .OrderBy(l => l.ReviewDate)
+                    .ThenBy(l => l.Id)
+                    .ToList();
 
-                int oldRating = log.Rating;
-                if (oldRating == newRating) return;
-
-                var word = await _database!.FindAsync<Word>(log.WordId);
-                if (word != null)
+                if (remainingLogs.Count == 0)
                 {
-                    var allWordLogs = (await _database!.Table<ReviewLog>()
-                        .Where(l => l.WordId == word.Id)
-                        .ToListAsync())
-                        .OrderBy(l => l.ReviewDate)
-                        .ThenBy(l => l.Id)
-                        .ToList();
-
-                    var priorLogs = allWordLogs
-                        .Where(l => l.Id != logId && (l.ReviewDate < log.ReviewDate || (l.ReviewDate == log.ReviewDate && l.Id < logId)))
-                        .ToList();
-                    var subsequentLogs = allWordLogs
-                        .Where(l => l.Id != logId && (l.ReviewDate > log.ReviewDate || (l.ReviewDate == log.ReviewDate && l.Id > logId)))
-                        .ToList();
-
-                    var previousLog = priorLogs.LastOrDefault();
-                    int preReps = priorLogs.Count;
-                    int preLapses = priorLogs.Count(l => l.Rating == 1);
-
-                    double preStability = 0.0;
-                    double preDifficulty = 0.0;
-                    DateTime? preLastReviewDate = null;
-
-                    if (preReps > 0)
+                    word.Reps = 0;
+                    word.Lapses = 0;
+                    word.Stability = 0.0;
+                    word.Difficulty = 0.0;
+                    word.LastReviewDate = null;
+                    word.NextReviewDate = null;
+                    if (word.State != (int)WordLearningState.Mastered)
                     {
-                        preStability = log.StabilityBefore > 0
-                            ? log.StabilityBefore
-                            : (previousLog != null && previousLog.StabilityAfter > 0 ? previousLog.StabilityAfter : word.Stability);
-                        preDifficulty = log.DifficultyBefore > 0
-                            ? log.DifficultyBefore
-                            : (previousLog != null && previousLog.DifficultyAfter > 0 ? previousLog.DifficultyAfter : word.Difficulty);
-                        preLastReviewDate = previousLog != null
-                            ? previousLog.ReviewDate
-                            : log.ReviewDate.AddDays(-Math.Max(1.0, preStability));
+                        word.State = (int)WordLearningState.New;
                     }
-
-                    int preState = preReps == 0
-                        ? (int)WordLearningState.New
-                        : ((preReps < 2 || (previousLog != null && previousLog.Rating == 1))
-                            ? (int)WordLearningState.Learning
-                            : (int)WordLearningState.Review);
-
+                }
+                else
+                {
+                    // 从剩余日志重演或恢复到最后一条日志的准确状态
                     var simWord = new Word
                     {
                         Id = word.Id,
                         Text = word.Text,
                         CreatedAt = word.CreatedAt,
-                        State = preState,
-                        Stability = preStability,
-                        Difficulty = preDifficulty,
-                        Reps = preReps,
-                        Lapses = preLapses,
-                        LastReviewDate = preLastReviewDate
+                        State = (int)WordLearningState.New,
+                        Stability = 0.0,
+                        Difficulty = 0.0,
+                        Reps = 0,
+                        Lapses = 0,
+                        LastReviewDate = null
                     };
 
-                    int elapsedDays = preReps == 0
-                        ? 0
-                        : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(preLastReviewDate ?? word.CreatedAt, log.ReviewDate));
-                    var (newS, newD, nextReview) = FsrsEngine.Review(simWord, newRating, log.ReviewDate);
-                    int scheduledDays = Math.Max(1, (int)Math.Round((nextReview.Date - FsrsEngine.GetLogicalDate(log.ReviewDate)).TotalDays));
-
-                    log.Rating = newRating;
-                    log.StabilityBefore = preStability;
-                    log.DifficultyBefore = preDifficulty;
-                    log.StabilityAfter = newS;
-                    log.DifficultyAfter = newD;
-                    log.State = preState;
-                    log.ElapsedDays = elapsedDays;
-                    log.ScheduledDays = scheduledDays;
-                    await _database!.UpdateAsync(log);
-
-                    simWord.Stability = newS;
-                    simWord.Difficulty = newD;
-                    simWord.LastReviewDate = log.ReviewDate;
-                    simWord.NextReviewDate = nextReview;
-                    simWord.Reps = preReps + 1;
-                    simWord.Lapses = preLapses + (newRating == 1 ? 1 : 0);
-                    simWord.State = (newRating == 1 || simWord.Reps < 2)
-                        ? (int)WordLearningState.Learning
-                        : (int)WordLearningState.Review;
-
-                    foreach (var subLog in subsequentLogs)
+                    foreach (var rLog in remainingLogs)
                     {
-                        int subPreState = simWord.State;
-                        double subPreS = simWord.Stability;
-                        double subPreD = simWord.Difficulty;
-                        int subElapsed = (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(simWord.LastReviewDate ?? word.CreatedAt, subLog.ReviewDate));
-                        var (subS, subD, subNext) = FsrsEngine.Review(simWord, subLog.Rating, subLog.ReviewDate);
-                        int subSched = Math.Max(1, (int)Math.Round((subNext.Date - FsrsEngine.GetLogicalDate(subLog.ReviewDate)).TotalDays));
+                        int rPreState = simWord.State;
+                        double rPreS = simWord.Stability;
+                        double rPreD = simWord.Difficulty;
+                        int rElapsed = simWord.Reps == 0
+                            ? 0
+                            : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(simWord.LastReviewDate ?? word.CreatedAt, rLog.ReviewDate));
+                        var (rNewS, rNewD, rNext) = FsrsEngine.Review(simWord, rLog.Rating, rLog.ReviewDate);
+                        int rSched = Math.Max(1, (int)Math.Round((rNext.Date - FsrsEngine.GetLogicalDate(rLog.ReviewDate)).TotalDays));
 
-                        subLog.StabilityBefore = subPreS;
-                        subLog.DifficultyBefore = subPreD;
-                        subLog.StabilityAfter = subS;
-                        subLog.DifficultyAfter = subD;
-                        subLog.State = subPreState;
-                        subLog.ElapsedDays = subElapsed;
-                        subLog.ScheduledDays = subSched;
-                        await _database!.UpdateAsync(subLog);
+                        if (Math.Abs(rLog.StabilityBefore - rPreS) > 0.001 || Math.Abs(rLog.StabilityAfter - rNewS) > 0.001)
+                        {
+                            rLog.StabilityBefore = rPreS;
+                            rLog.DifficultyBefore = rPreD;
+                            rLog.StabilityAfter = rNewS;
+                            rLog.DifficultyAfter = rNewD;
+                            rLog.State = rPreState;
+                            rLog.ElapsedDays = rElapsed;
+                            rLog.ScheduledDays = rSched;
+                            conn.Update(rLog);
+                        }
 
-                        simWord.Stability = subS;
-                        simWord.Difficulty = subD;
-                        simWord.LastReviewDate = subLog.ReviewDate;
-                        simWord.NextReviewDate = subNext;
+                        simWord.Stability = rNewS;
+                        simWord.Difficulty = rNewD;
+                        simWord.LastReviewDate = rLog.ReviewDate;
+                        simWord.NextReviewDate = rNext;
                         simWord.Reps += 1;
-                        if (subLog.Rating == 1) simWord.Lapses += 1;
-                        simWord.State = (subLog.Rating == 1 || simWord.Reps < 2)
+                        if (rLog.Rating == 1) simWord.Lapses += 1;
+                        simWord.State = (rLog.Rating == 1 || simWord.Reps < 2)
                             ? (int)WordLearningState.Learning
                             : (int)WordLearningState.Review;
                     }
 
+                    word.Reps = simWord.Reps;
+                    word.Lapses = simWord.Lapses;
                     word.Stability = simWord.Stability;
                     word.Difficulty = simWord.Difficulty;
                     word.LastReviewDate = simWord.LastReviewDate;
-                    word.Reps = simWord.Reps;
-                    word.Lapses = simWord.Lapses;
 
                     if (word.State == (int)WordLearningState.Mastered)
                     {
-                        // 【已掌握】为独立分类，改判复习仅更新底层 FSRS 科学参数，业务状态恒为 Mastered 且免排期
+                        // 【已掌握】为独立分类，撤销复习后业务状态恒为 Mastered 且免排期
                         word.NextReviewDate = null;
                     }
-                    else
+                    else if (!isSyncRevert)
                     {
+                        // 用户主动撤销今日复习：该词立即回到当前逻辑日待复习队列，并恢复 FSRS 学习/复习状态
+                        word.NextReviewDate = FsrsEngine.GetLogicalToday();
                         word.State = simWord.State;
-                        word.NextReviewDate = simWord.NextReviewDate;
-                    }
-
-                    word.StateUpdatedAt = DateTime.Now;
-                    await _database!.UpdateAsync(word);
-                }
-                else
-                {
-                    log.Rating = newRating;
-                    await _database!.UpdateAsync(log);
-                }
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.ChangeTodayReviewRatingAsync");
-                throw;
-            }
-            finally
-            {
-                _dbLock.Release();
-            }
-
-            NotifyDataChanged();
-        }
-
-        public async Task RevertTodayReviewAsync(int logId, bool isSyncRevert = false)
-        {
-            await EnsureInitializedAsync();
-            await _dbLock.WaitAsync();
-            try
-            {
-                var log = await _database!.FindAsync<ReviewLog>(logId);
-                if (log == null) return;
-
-                var word = await _database!.FindAsync<Word>(log.WordId);
-                await _database!.DeleteAsync<ReviewLog>(logId);
-
-                if (word != null)
-                {
-                    var remainingLogs = (await _database!.Table<ReviewLog>()
-                        .Where(l => l.WordId == word.Id)
-                        .ToListAsync())
-                        .OrderBy(l => l.ReviewDate)
-                        .ThenBy(l => l.Id)
-                        .ToList();
-
-                    if (remainingLogs.Count == 0)
-                    {
-                        word.Reps = 0;
-                        word.Lapses = 0;
-                        word.Stability = 0.0;
-                        word.Difficulty = 0.0;
-                        word.LastReviewDate = null;
-                        word.NextReviewDate = null;
-                        if (word.State != (int)WordLearningState.Mastered)
-                        {
-                            word.State = (int)WordLearningState.New;
-                        }
                     }
                     else
                     {
-                        // 从剩余日志重演或恢复到最后一条日志的准确状态
-                        var simWord = new Word
-                        {
-                            Id = word.Id,
-                            Text = word.Text,
-                            CreatedAt = word.CreatedAt,
-                            State = (int)WordLearningState.New,
-                            Stability = 0.0,
-                            Difficulty = 0.0,
-                            Reps = 0,
-                            Lapses = 0,
-                            LastReviewDate = null
-                        };
-
-                        foreach (var rLog in remainingLogs)
-                        {
-                            int rPreState = simWord.State;
-                            double rPreS = simWord.Stability;
-                            double rPreD = simWord.Difficulty;
-                            int rElapsed = simWord.Reps == 0
-                                ? 0
-                                : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(simWord.LastReviewDate ?? word.CreatedAt, rLog.ReviewDate));
-                            var (rNewS, rNewD, rNext) = FsrsEngine.Review(simWord, rLog.Rating, rLog.ReviewDate);
-                            int rSched = Math.Max(1, (int)Math.Round((rNext.Date - FsrsEngine.GetLogicalDate(rLog.ReviewDate)).TotalDays));
-
-                            if (Math.Abs(rLog.StabilityBefore - rPreS) > 0.001 || Math.Abs(rLog.StabilityAfter - rNewS) > 0.001)
-                            {
-                                rLog.StabilityBefore = rPreS;
-                                rLog.DifficultyBefore = rPreD;
-                                rLog.StabilityAfter = rNewS;
-                                rLog.DifficultyAfter = rNewD;
-                                rLog.State = rPreState;
-                                rLog.ElapsedDays = rElapsed;
-                                rLog.ScheduledDays = rSched;
-                                await _database!.UpdateAsync(rLog);
-                            }
-
-                            simWord.Stability = rNewS;
-                            simWord.Difficulty = rNewD;
-                            simWord.LastReviewDate = rLog.ReviewDate;
-                            simWord.NextReviewDate = rNext;
-                            simWord.Reps += 1;
-                            if (rLog.Rating == 1) simWord.Lapses += 1;
-                            simWord.State = (rLog.Rating == 1 || simWord.Reps < 2)
-                                ? (int)WordLearningState.Learning
-                                : (int)WordLearningState.Review;
-                        }
-
-                        word.Reps = simWord.Reps;
-                        word.Lapses = simWord.Lapses;
-                        word.Stability = simWord.Stability;
-                        word.Difficulty = simWord.Difficulty;
-                        word.LastReviewDate = simWord.LastReviewDate;
-
-                        if (word.State == (int)WordLearningState.Mastered)
-                        {
-                            // 【已掌握】为独立分类，撤销复习后业务状态恒为 Mastered 且免排期
-                            word.NextReviewDate = null;
-                        }
-                        else if (!isSyncRevert)
-                        {
-                            // 用户主动撤销今日复习：该词立即回到当前逻辑日待复习队列，并恢复 FSRS 学习/复习状态
-                            word.NextReviewDate = FsrsEngine.GetLogicalToday();
-                            word.State = simWord.State;
-                        }
-                        else
-                        {
-                            word.NextReviewDate = simWord.NextReviewDate;
-                            word.State = simWord.State;
-                        }
+                        word.NextReviewDate = simWord.NextReviewDate;
+                        word.State = simWord.State;
                     }
-
-                    if (!isSyncRevert)
-                    {
-                        word.StateUpdatedAt = DateTime.Now;
-                        DateTime localRev = log.ReviewDate.Kind == DateTimeKind.Utc ? log.ReviewDate.ToLocalTime() : log.ReviewDate;
-                        string tombKey = $"{word.Text.Trim().ToLowerInvariant()}_{localRev:yyyyMMddHHmmss}";
-                        await AddTombstoneInternalAsync("review_log", tombKey, DateTime.Now);
-                    }
-                    else if (word.StateUpdatedAt <= log.ReviewDate.AddSeconds(5))
-                    {
-                        word.StateUpdatedAt = word.LastReviewDate ?? word.CreatedAt;
-                    }
-
-                    await _database!.UpdateAsync(word);
                 }
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.RevertTodayReviewAsync");
-                throw;
-            }
-            finally
-            {
-                _dbLock.Release();
-            }
 
-            NotifyDataChanged();
+                if (!isSyncRevert)
+                {
+                    word.StateUpdatedAt = revision;
+                    DateTime localRev = log.ReviewDate.Kind == DateTimeKind.Utc ? log.ReviewDate.ToLocalTime() : log.ReviewDate;
+                    string tombKey = $"{word.Text.Trim().ToLowerInvariant()}_{localRev:yyyyMMddHHmmss}";
+                    SyncMergeEngine.UpsertTombstone(conn, "review_log", tombKey, revision);
+                }
+                SaveLearningState(conn, word);
+                changed = true;
+            });
+            if (changed) NotifyDataChanged();
         }
 
         public async Task CleanupExpiredTombstonesAsync(int retentionDays = 90)
@@ -1928,9 +1969,7 @@ namespace NihongoVocab.Services
                 var idList = wordIds.Distinct().ToList();
                 if (idList.Count == 0) return;
 
-                var wordsToDelete = await _database!.Table<Word>()
-                    .Where(w => idList.Contains(w.Id))
-                    .ToListAsync();
+                var wordsToDelete = await QueryWordsByIdsChunkedAsync(_database!, idList);
 
                 DateTime now = DateTime.Now;
                 await _database!.RunInTransactionAsync(conn =>
@@ -2063,8 +2102,7 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var idSet = new HashSet<int>(wordIds);
-                var words = await _database!.Table<Word>().Where(w => idSet.Contains(w.Id)).ToListAsync();
+                var words = await QueryWordsByIdsChunkedAsync(_database!, wordIds);
                 DateTime now = DateTime.Now;
 
                 // 科学且彻底的“重新在今天导入”：
@@ -2631,13 +2669,29 @@ namespace NihongoVocab.Services
         public async Task<long> GetDataVersionAsync()
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<long>("PRAGMA data_version;");
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<long>("PRAGMA data_version;");
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
 
         public async Task<long> GetSyncContentVersionAsync()
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<long>("SELECT Version FROM SyncContentVersion WHERE Id = 1;");
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<long>("SELECT Version FROM SyncContentVersion WHERE Id = 1;");
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -2646,7 +2700,15 @@ namespace NihongoVocab.Services
         public async Task<T> ExecuteScalarAsync<T>(string sql)
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<T>(sql);
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<T>(sql);
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -2655,7 +2717,15 @@ namespace NihongoVocab.Services
         public async Task<int> GetBusyTimeoutAsync()
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<int>("PRAGMA busy_timeout;");
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<int>("PRAGMA busy_timeout;");
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -2664,7 +2734,15 @@ namespace NihongoVocab.Services
         public async Task<string> GetJournalModeAsync()
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<string>("PRAGMA journal_mode;");
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<string>("PRAGMA journal_mode;");
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -2673,8 +2751,140 @@ namespace NihongoVocab.Services
         public async Task<int> GetSynchronousModeAsync()
         {
             await EnsureInitializedAsync();
-            return await _database!.ExecuteScalarAsync<int>("PRAGMA synchronous;");
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.ExecuteScalarAsync<int>("PRAGMA synchronous;");
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
         }
+
+        #region 增量同步 SQL 查询与单事务批处理
+
+        public async Task<List<WordList>> GetWordListsModifiedSinceAsync(DateTime since)
+        {
+            await EnsureInitializedAsync();
+            await _dbLock.WaitAsync();
+            try
+            {
+                long ticks = since.Ticks;
+                return await _database!.QueryAsync<WordList>(
+                    "SELECT * FROM WordLists WHERE UpdatedAt >= ? OR CreatedAt >= ? ORDER BY CreatedAt DESC",
+                    ticks, ticks);
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "DatabaseService.GetWordListsModifiedSinceAsync");
+                return new List<WordList>();
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
+        }
+
+        public async Task<List<Word>> GetWordsModifiedSinceAsync(DateTime since)
+        {
+            await EnsureInitializedAsync();
+            await _dbLock.WaitAsync();
+            try
+            {
+                long ticks = since.Ticks;
+                var words = await _database!.QueryAsync<Word>(
+                    "SELECT * FROM Words WHERE StateUpdatedAt >= ? OR MetaUpdatedAt >= ? OR CreatedAt >= ? " +
+                    "OR (LastReviewDate IS NOT NULL AND LastReviewDate >= ?) ORDER BY CreatedAt DESC",
+                    ticks, ticks, ticks, ticks);
+                if (words.Count > 0)
+                {
+                    var lists = await _database.Table<WordList>().ToListAsync();
+                    var dict = lists.ToDictionary(l => l.Id, l => l.Name);
+                    foreach (var w in words)
+                    {
+                        if (w.WordListId.HasValue && dict.TryGetValue(w.WordListId.Value, out var listName))
+                        {
+                            w.WordListName = listName;
+                        }
+                    }
+                }
+                return words;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "DatabaseService.GetWordsModifiedSinceAsync");
+                return new List<Word>();
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
+        }
+
+        // 文本是兼容协议的关联键。改名产生新键，必须带出该词全部历史。
+        internal const string ModifiedLogsSql =
+            "SELECT * FROM ReviewLogs WHERE ReviewDate >= ? OR RevisedAt >= ? OR WordId IN " +
+            "(SELECT Id FROM Words WHERE StateUpdatedAt >= ? OR MetaUpdatedAt >= ?) ORDER BY ReviewDate ASC";
+
+        public async Task<List<ReviewLog>> GetReviewLogsModifiedSinceAsync(DateTime since)
+        {
+            await EnsureInitializedAsync();
+            await _dbLock.WaitAsync();
+            try
+            {
+                long ticks = since.Ticks;
+                return await _database!.QueryAsync<ReviewLog>(
+                    ModifiedLogsSql, ticks, ticks, ticks, ticks);
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "DatabaseService.GetReviewLogsModifiedSinceAsync");
+                return new List<ReviewLog>();
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
+        }
+
+        public async Task<List<SyncTombstone>> GetTombstonesModifiedSinceAsync(DateTime since)
+        {
+            await EnsureInitializedAsync();
+            await _dbLock.WaitAsync();
+            try
+            {
+                return await _database!.QueryAsync<SyncTombstone>(
+                    "SELECT * FROM SyncTombstones WHERE DeletedAt >= ?",
+                    since.Ticks);
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "DatabaseService.GetTombstonesModifiedSinceAsync");
+                return new List<SyncTombstone>();
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
+        }
+
+        public async Task RunBatchInTransactionAsync(Action<SQLiteConnection> action)
+        {
+            if (action == null) throw new ArgumentNullException(nameof(action));
+            await EnsureInitializedAsync();
+            await _dbLock.WaitAsync();
+            try
+            {
+                await _database!.RunInTransactionAsync(action);
+            }
+            finally
+            {
+                _dbLock.Release();
+            }
+        }
+
+        #endregion
 
         #region 自动备份与灾难恢复
 
@@ -2834,7 +3044,7 @@ namespace NihongoVocab.Services
         /// <summary>
         /// 从指定的备份文件安全还原数据库
         /// </summary>
-        public async Task<bool> RestoreFromBackupFileAsync(string backupPath)
+        public async Task<bool> RestoreFromBackupFileAsync(string backupPath, bool promoteEpoch = false, DateTime? snapshotTime = null)
         {
             if (!File.Exists(backupPath)) return false;
 
@@ -2888,8 +3098,94 @@ namespace NihongoVocab.Services
             string restoreTemp = _dbPath + ".restore_" + Guid.NewGuid().ToString("N");
             bool hasPreRestore = false;
             bool replacedDatabase = false;
+            List<PairedDevice> preservedDevices = new();
+            List<UserPreference> preservedPrefs = new();
             try
             {
+                // 0. 暂存当前已绑定设备与非同步偏好，防止还原旧快照后踢掉已授权手机或丢失应用设置
+                if (_database != null)
+                {
+                    try { preservedDevices = await _database.Table<PairedDevice>().ToListAsync(); } catch { }
+                    try
+                    {
+                        preservedPrefs = await _database.Table<UserPreference>()
+                            .Where(p => p.Key != "sync_epoch" && p.Key != "data_version")
+                            .ToListAsync();
+                    }
+                    catch { }
+                }
+                else if (File.Exists(_dbPath))
+                {
+                    SQLiteAsyncConnection? preSnap = null;
+                    try
+                    {
+                        preSnap = new SQLiteAsyncConnection(new SQLiteConnectionString(
+                            _dbPath, SQLiteOpenFlags.ReadOnly | SQLiteOpenFlags.FullMutex, storeDateTimeAsTicks: true));
+                        try { preservedDevices = await preSnap.Table<PairedDevice>().ToListAsync(); } catch { }
+                        try
+                        {
+                            preservedPrefs = await preSnap.Table<UserPreference>()
+                                .Where(p => p.Key != "sync_epoch" && p.Key != "data_version")
+                                .ToListAsync();
+                        }
+                        catch { }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (preSnap != null)
+                        {
+                            try { await preSnap.CloseAsync(); } catch { }
+                        }
+                    }
+                }
+
+                // 在临时副本完成迁移、纪元轮换和时间戳更新。任何一步失败都不会发布半成品。
+                File.Copy(backupPath, restoreTemp);
+                var staged = new DatabaseService(restoreTemp);
+                try
+                {
+                    await staged.InitializeAsync();
+                    if (promoteEpoch)
+                        await staged.RunBatchInTransactionAsync(conn => PromoteSnapshot(conn, snapshotTime));
+                    if (preservedDevices.Count > 0 || preservedPrefs.Count > 0)
+                    {
+                        await staged.RunBatchInTransactionAsync(conn =>
+                        {
+                            foreach (var dev in preservedDevices)
+                            {
+                                var existingById = conn.Table<PairedDevice>()
+                                    .FirstOrDefault(d => d.Id == dev.Id);
+                                if (existingById != null)
+                                {
+                                    if (dev.LastSeenAt >= existingById.LastSeenAt || existingById.AuthToken != dev.AuthToken)
+                                        conn.Update(dev);
+                                }
+                                else
+                                {
+                                    var existingByToken = conn.Table<PairedDevice>()
+                                        .FirstOrDefault(d => d.AuthToken == dev.AuthToken);
+                                    if (existingByToken == null)
+                                        conn.Insert(dev);
+                                }
+                            }
+
+                            foreach (var pref in preservedPrefs)
+                            {
+                                conn.Execute(
+                                    "INSERT OR IGNORE INTO UserPreferences (Key, Value) VALUES (?, ?)",
+                                    pref.Key, pref.Value);
+                            }
+                        });
+                    }
+                    if (await staged._database!.ExecuteScalarAsync<int>("PRAGMA wal_checkpoint(TRUNCATE)") != 0)
+                        throw new IOException("Cannot checkpoint the restored database.");
+                }
+                finally
+                {
+                    await staged.CloseAsync();
+                }
+
                 // 1. 关闭现有连接前冲刷 WAL 并关闭连接
                 if (_database != null)
                 {
@@ -2907,8 +3203,6 @@ namespace NihongoVocab.Services
                     File.Copy(_dbPath, preRestore, true);
                     hasPreRestore = true;
                 }
-                File.Copy(backupPath, restoreTemp);
-
                 // 3. 删除 WAL 与 SHM 临时缓存
                 string walPath = _dbPath + "-wal";
                 string shmPath = _dbPath + "-shm";
@@ -2919,15 +3213,8 @@ namespace NihongoVocab.Services
                 File.Move(restoreTemp, _dbPath, overwrite: true);
                 replacedDatabase = true;
 
-                // 5. 重新建立并初始化连接
-                _database = new SQLiteAsyncConnection(new SQLiteConnectionString(_dbPath, _openFlags, storeDateTimeAsTicks: true));
-                await _database.ExecuteScalarAsync<string>("PRAGMA journal_mode=WAL;");
-                await _database.ExecuteAsync("PRAGMA synchronous=NORMAL;");
-                await _database.ExecuteScalarAsync<int>("PRAGMA busy_timeout=5000;");
-                await _database.CreateTableAsync<UserPreference>();
-                await _database.CreateTableAsync<SyncTombstone>();
-                await EnsureSyncContentChangeTrackingAsync(_database);
-                _isInitialized = true;
+                // 5. 重新建立连接并运行完整架构初始化与迁移（调用内部无锁版本防止 _dbLock 死锁）
+                await InitializeConnectionCoreAsync();
 
                 NotifyDataChanged();
                 return true;
@@ -2971,7 +3258,10 @@ namespace NihongoVocab.Services
             }
             finally
             {
-                try { if (File.Exists(restoreTemp)) File.Delete(restoreTemp); } catch { }
+                foreach (string suffix in new[] { "", "-wal", "-shm" })
+                {
+                    try { File.Delete(restoreTemp + suffix); } catch (IOException) { }
+                }
                 _dbLock.Release();
             }
         }
@@ -3005,27 +3295,23 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                var pref = await _database!.Table<UserPreference>().FirstOrDefaultAsync(p => p.Key == "sync_epoch");
-                if (pref != null && !string.IsNullOrWhiteSpace(pref.Value))
-                {
-                    return pref.Value;
-                }
-
-                string defaultEpoch = "epoch_" + Guid.NewGuid().ToString("N");
-                await _database!.ExecuteAsync(
-                    "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)",
-                    defaultEpoch);
-                return defaultEpoch;
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.GetSyncEpochAsync");
-                return "epoch_default";
+                string epoch = string.Empty;
+                await _database!.RunInTransactionAsync(conn => epoch = ReadOrCreateEpoch(conn));
+                return epoch;
             }
             finally
             {
                 _dbLock.Release();
             }
+        }
+
+        internal static string ReadOrCreateEpoch(SQLiteConnection conn)
+        {
+            var epoch = conn.ExecuteScalar<string>("SELECT Value FROM UserPreferences WHERE Key = 'sync_epoch'");
+            if (!string.IsNullOrWhiteSpace(epoch)) return epoch;
+            epoch = "epoch_" + Guid.NewGuid().ToString("N");
+            conn.Execute("INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)", epoch);
+            return epoch;
         }
 
         /// <summary>
@@ -3037,20 +3323,24 @@ namespace NihongoVocab.Services
             await _dbLock.WaitAsync();
             try
             {
-                string newEpoch = "epoch_" + Guid.NewGuid().ToString("N");
-                await _database!.ExecuteAsync(
-                    "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)",
-                    newEpoch);
-                await _database!.ExecuteAsync(
-                    "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('data_version', " +
-                    "COALESCE((SELECT CAST(Value AS INTEGER) FROM UserPreferences WHERE Key = 'data_version'), 0) + 1)");
+                string newEpoch = string.Empty;
+                await _database!.RunInTransactionAsync(conn =>
+                {
+                    newEpoch = "epoch_" + Guid.NewGuid().ToString("N");
+                    conn.Execute(
+                        "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)",
+                        newEpoch);
+                    conn.Execute(
+                        "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('data_version', " +
+                        "COALESCE((SELECT CAST(Value AS INTEGER) FROM UserPreferences WHERE Key = 'data_version'), 0) + 1)");
+                });
                 NotifyDataChanged();
                 return newEpoch;
             }
             catch (Exception ex)
             {
                 CrashLogger.LogException(ex, "DatabaseService.RotateSyncEpochAsync");
-                return "epoch_" + Guid.NewGuid().ToString("N");
+                throw;
             }
             finally
             {
@@ -3068,56 +3358,27 @@ namespace NihongoVocab.Services
         /// </summary>
         public async Task<string> ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync(DateTime? snapshotTime = null)
         {
-            await EnsureInitializedAsync();
-            await _dbLock.WaitAsync();
-            try
-            {
-                string newEpoch = "epoch_" + Guid.NewGuid().ToString("N");
+            string epoch = string.Empty;
+            await RunBatchInTransactionAsync(conn => epoch = PromoteSnapshot(conn, snapshotTime));
+            NotifyDataChanged();
+            return epoch;
+        }
 
-                // 1. 保存新的权威 SyncEpoch
-                await _database!.ExecuteAsync(
-                    "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)",
-                    newEpoch);
+        private static string PromoteSnapshot(SQLiteConnection conn, DateTime? snapshotTime)
+        {
+            string epoch = "epoch_" + Guid.NewGuid().ToString("N");
+            conn.Execute("INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('sync_epoch', ?)", epoch);
+            if (snapshotTime.HasValue)
+                conn.Execute("DELETE FROM SyncTombstones WHERE DeletedAt >= ?", snapshotTime.Value.Ticks);
+            else
+                conn.DeleteAll<SyncTombstone>();
 
-                // 2. 清理快照时间之后残留的本地墓碑（若无快照时间则清空全部墓碑）
-                if (snapshotTime.HasValue)
-                {
-                    await _database!.ExecuteAsync(
-                        "DELETE FROM SyncTombstones WHERE DeletedAt >= ?",
-                        snapshotTime.Value);
-                }
-                else
-                {
-                    await _database!.ExecuteAsync("DELETE FROM SyncTombstones");
-                }
-
-                // 3. 将还原得到的所有单词的状态与元数据更新时间戳提升至当前时刻（+1秒，抵消时钟偏差，对齐系统统一本地时间基准）
-                long nowTicks = DateTime.Now.AddSeconds(1).Ticks;
-                await _database!.ExecuteAsync(
-                    "UPDATE Words SET StateUpdatedAt = ?, MetaUpdatedAt = ?",
-                    nowTicks, nowTicks);
-
-                // 4. 词单 UpdatedAt 同样提升
-                string nowIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                await _database!.ExecuteAsync("UPDATE WordLists SET UpdatedAt = ?", nowIso);
-
-                // 5. 递增 data_version
-                await _database!.ExecuteAsync(
-                    "INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('data_version', " +
-                    "COALESCE((SELECT CAST(Value AS INTEGER) FROM UserPreferences WHERE Key = 'data_version'), 0) + 1)");
-
-                NotifyDataChanged();
-                return newEpoch;
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "DatabaseService.ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync");
-                return string.Empty;
-            }
-            finally
-            {
-                _dbLock.Release();
-            }
+            long ticks = DateTime.Now.AddSeconds(1).Ticks;
+            conn.Execute("UPDATE Words SET StateUpdatedAt = ?, MetaUpdatedAt = ?", ticks, ticks);
+            conn.Execute("UPDATE WordLists SET UpdatedAt = ?", ticks);
+            conn.Execute("INSERT OR REPLACE INTO UserPreferences (Key, Value) VALUES ('data_version', " +
+                "COALESCE((SELECT CAST(Value AS INTEGER) FROM UserPreferences WHERE Key = 'data_version'), 0) + 1)");
+            return epoch;
         }
 
         #endregion

@@ -45,7 +45,7 @@ namespace NihongoVocab.SyncService
     public sealed class HttpSyncServer : IAsyncDisposable, IDisposable
     {
         public const int DefaultPort = 52080;
-        public const string ServerVersion = "1.5.3";
+        public const string ServerVersion = "1.6.3";
         public int Port { get; }
 
         private TcpListener? _tcpListener;
@@ -53,7 +53,8 @@ namespace NihongoVocab.SyncService
         private readonly CancellationTokenSource _shutdownCts;
         private CancellationTokenSource? _serverCts;
         private Task? _listenTask;
-        private static volatile bool _isMaintenanceLocked = false;
+        private long _maintenanceLockUntilUnixMs = 0;
+        private bool IsMaintenanceLocked => Volatile.Read(ref _maintenanceLockUntilUnixMs) > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         private readonly ConcurrentDictionary<string, (int Attempts, DateTime WindowStartUtc, DateTime LockedUntilUtc)> _pairingAttempts = new();
 
         private sealed class SseClient : IAsyncDisposable, IDisposable
@@ -160,6 +161,57 @@ namespace NihongoVocab.SyncService
             _heartbeatTask = Task.Run(() => SendHeartbeatLoopAsync(_serverCts.Token), _serverCts.Token);
         }
 
+        private async Task BroadcastRawToSseClientsAsync(byte[] bytes, string? excludeToken = null, string? targetDeviceId = null)
+        {
+            var clients = _sseClients.ToArray();
+            if (clients.Length == 0) return;
+
+            var deadClients = new ConcurrentBag<Guid>();
+            string? trimmedTargetId = string.IsNullOrWhiteSpace(targetDeviceId) ? null : targetDeviceId.Trim();
+
+            var tasks = new List<Task>(clients.Length);
+            foreach (var kvp in clients)
+            {
+                if (!string.IsNullOrEmpty(excludeToken) && kvp.Value.Token == excludeToken)
+                {
+                    continue;
+                }
+                if (trimmedTargetId != null &&
+                    !string.Equals(kvp.Value.DeviceId, trimmedTargetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var clientId = kvp.Key;
+                var sseClient = kvp.Value;
+                tasks.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                        await sseClient.SendRawAsync(bytes, writeCts.Token);
+                    }
+                    catch
+                    {
+                        deadClients.Add(clientId);
+                    }
+                }));
+            }
+
+            if (tasks.Count > 0)
+            {
+                await Task.WhenAll(tasks);
+            }
+
+            foreach (var id in deadClients)
+            {
+                if (_sseClients.TryRemove(id, out var deadClient))
+                {
+                    deadClient.Dispose();
+                }
+            }
+        }
+
         private async Task SendHeartbeatLoopAsync(CancellationToken token)
         {
             byte[] keepAliveBytes = Encoding.UTF8.GetBytes(": keep-alive\n\n");
@@ -170,27 +222,7 @@ namespace NihongoVocab.SyncService
                     await Task.Delay(TimeSpan.FromSeconds(15), token);
                     if (_sseClients.IsEmpty) continue;
 
-                    var deadClients = new List<Guid>();
-                    foreach (var kvp in _sseClients)
-                    {
-                        try
-                        {
-                            using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                            await kvp.Value.SendRawAsync(keepAliveBytes, writeCts.Token);
-                        }
-                        catch
-                        {
-                            deadClients.Add(kvp.Key);
-                        }
-                    }
-
-                    foreach (var id in deadClients)
-                    {
-                        if (_sseClients.TryRemove(id, out var deadClient))
-                        {
-                            deadClient.Dispose();
-                        }
-                    }
+                    await BroadcastRawToSseClientsAsync(keepAliveBytes);
                 }
                 catch (OperationCanceledException)
                 {
@@ -221,32 +253,7 @@ namespace NihongoVocab.SyncService
             string message = $"event: data_changed\ndata: {json}\n\n";
             byte[] bytes = Encoding.UTF8.GetBytes(message);
 
-            var deadClients = new List<Guid>();
-            foreach (var kvp in _sseClients)
-            {
-                if (!string.IsNullOrEmpty(excludeToken) && kvp.Value.Token == excludeToken)
-                {
-                    continue; // 排除发起本次推送的来源设备，杜绝乒乓无限回音
-                }
-
-                try
-                {
-                    using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    await kvp.Value.SendRawAsync(bytes, writeCts.Token);
-                }
-                catch
-                {
-                    deadClients.Add(kvp.Key);
-                }
-            }
-
-            foreach (var id in deadClients)
-            {
-                if (_sseClients.TryRemove(id, out var deadClient))
-                {
-                    deadClient.Dispose();
-                }
-            }
+            await BroadcastRawToSseClientsAsync(bytes, excludeToken: excludeToken);
         }
 
         public async Task<int> BroadcastRequestPushAsync(string? targetDeviceId = null)
@@ -264,26 +271,40 @@ namespace NihongoVocab.SyncService
             string message = $"event: request_push\ndata: {json}\n\n";
             byte[] bytes = Encoding.UTF8.GetBytes(message);
 
+            var clients = _sseClients.ToArray();
+            var deadClients = new ConcurrentBag<Guid>();
             int sentCount = 0;
-            var deadClients = new List<Guid>();
-            foreach (var kvp in _sseClients)
+            string? trimmedTargetId = string.IsNullOrWhiteSpace(targetDeviceId) ? null : targetDeviceId.Trim();
+
+            var tasks = new List<Task>(clients.Length);
+            foreach (var kvp in clients)
             {
-                if (!string.IsNullOrWhiteSpace(targetDeviceId) &&
-                    !string.Equals(kvp.Value.DeviceId, targetDeviceId.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (trimmedTargetId != null &&
+                    !string.Equals(kvp.Value.DeviceId, trimmedTargetId, StringComparison.OrdinalIgnoreCase))
                 {
                     continue; // 定向推送过滤
                 }
 
-                try
+                var clientId = kvp.Key;
+                var sseClient = kvp.Value;
+                tasks.Add(Task.Run(async () =>
                 {
-                    using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    await kvp.Value.SendRawAsync(bytes, writeCts.Token);
-                    sentCount++;
-                }
-                catch
-                {
-                    deadClients.Add(kvp.Key);
-                }
+                    try
+                    {
+                        using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                        await sseClient.SendRawAsync(bytes, writeCts.Token);
+                        Interlocked.Increment(ref sentCount);
+                    }
+                    catch
+                    {
+                        deadClients.Add(clientId);
+                    }
+                }));
+            }
+
+            if (tasks.Count > 0)
+            {
+                await Task.WhenAll(tasks);
             }
 
             foreach (var id in deadClients)
@@ -330,17 +351,14 @@ namespace NihongoVocab.SyncService
                 var headers = "HTTP/1.1 200 OK\r\n" +
                               "Content-Type: text/event-stream; charset=utf-8\r\n" +
                               "Cache-Control: no-cache, no-transform\r\n" +
-                              "Connection: keep-alive\r\n" +
-                              "Access-Control-Allow-Origin: *\r\n" +
-                              "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
-                              "Access-Control-Allow-Headers: Content-Type, Authorization, X-Sync-Token\r\n\r\n";
+                              "Connection: keep-alive\r\n\r\n";
                 byte[] headerBytes = Encoding.UTF8.GetBytes(headers);
                 await sseClient.SendRawAsync(headerBytes, CancellationToken.None);
 
                 long currentVersion = 0;
                 try
                 {
-                    currentVersion = await _dbService.GetDataVersionAsync();
+                    currentVersion = await _dbService.GetSyncContentVersionAsync();
                 }
                 catch { }
 
@@ -497,10 +515,16 @@ namespace NihongoVocab.SyncService
                     var remoteEndPoint = client.Client.RemoteEndPoint as IPEndPoint;
                     var remoteIp = remoteEndPoint?.Address;
 
-                    // CORS OPTIONS 预检请求
+                    // 拒绝浏览器跨站请求（原生桌面/移动客户端不携带 Origin 或 cross-site Sec-Fetch-Site）
+                    if (HasDisallowedBrowserHeaders(headers))
+                    {
+                        await SendHttpJsonAsync(stream, 403, "Forbidden", new { error = "Forbidden: cross-origin browser requests are not allowed" }, reqToken);
+                        return;
+                    }
+
                     if (method == "OPTIONS")
                     {
-                        await SendHttpResponseAsync(stream, 204, "No Content", Array.Empty<byte>());
+                        await SendHttpResponseAsync(stream, 405, "Method Not Allowed", Array.Empty<byte>());
                         return;
                     }
 
@@ -550,18 +574,12 @@ namespace NihongoVocab.SyncService
                             return;
                         }
 
-                        byte[]? pairBytes = await ReadBodyAsync(stream, rawBuf, bodyStartOffset, totalBuffered, (int)contentLength, reqToken);
-                        if (pairBytes == null)
+                        var (pairBodyOk, pairReq) = await ReadJsonBodyAsync<PairingRequest>(stream, rawBuf, bodyStartOffset, totalBuffered, (int)contentLength, reqToken);
+                        if (!pairBodyOk)
                         {
-                            await SendHttpJsonAsync(stream, 400, "Bad Request", new { error = "Incomplete pairing request" }, reqToken);
+                            await SendHttpJsonAsync(stream, 400, "Bad Request", new { error = "Incomplete or invalid pairing request" }, reqToken);
                             return;
                         }
-                        PairingRequest? pairReq = null;
-                        try
-                        {
-                            pairReq = JsonSerializer.Deserialize<PairingRequest>(pairBytes, _incomingJsonOptions);
-                        }
-                        catch { }
 
                         string code = pairReq?.GetEffectiveCode() ?? string.Empty;
                         if (string.IsNullOrWhiteSpace(code))
@@ -637,7 +655,7 @@ namespace NihongoVocab.SyncService
                     // 3. POST /api/sync/pull (拉取数据)
                     if (path.Equals("/api/sync/pull", StringComparison.OrdinalIgnoreCase) && (method == "POST" || method == "GET"))
                     {
-                        if (_isMaintenanceLocked)
+                        if (IsMaintenanceLocked)
                         {
                             await SendHttpJsonAsync(stream, 503, "Service Unavailable", new { error = "maintenance_in_progress", message = "电脑端正在进行数据维护与备份还原，同步暂时锁定，请稍后重试。" }, reqToken);
                             return;
@@ -662,6 +680,7 @@ namespace NihongoVocab.SyncService
 
                         long? since = ParseSinceFromQuery(queryString);
                         var payload = await BuildSyncPayloadAsync(since);
+                        payload.PairedDeviceId = device.Id;
 
                         await SendHttpJsonAsync(stream, 200, "OK", payload, reqToken);
                         return;
@@ -670,7 +689,7 @@ namespace NihongoVocab.SyncService
                     // 4. POST /api/sync/push (推送数据合并)
                     if (path.Equals("/api/sync/push", StringComparison.OrdinalIgnoreCase) && method == "POST")
                     {
-                        if (_isMaintenanceLocked)
+                        if (IsMaintenanceLocked)
                         {
                             await SendHttpJsonAsync(stream, 503, "Service Unavailable", new { error = "maintenance_in_progress", message = "电脑端正在进行数据维护与备份还原，同步暂时锁定，请稍后重试。" }, reqToken);
                             return;
@@ -701,21 +720,11 @@ namespace NihongoVocab.SyncService
                             return;
                         }
 
-                        byte[]? bodyBytes = await ReadBodyAsync(stream, rawBuf, bodyStartOffset, totalBuffered, (int)contentLength, reqToken);
-                        if (bodyBytes == null)
+                        var (bodyComplete, incomingPayload) = await ReadJsonBodyAsync<SyncPayload>(stream, rawBuf, bodyStartOffset, totalBuffered, (int)contentLength, reqToken);
+                        if (!bodyComplete)
                         {
                             await SendHttpJsonAsync(stream, 400, "Bad Request", new { error = "Incomplete request body" }, reqToken);
                             return;
-                        }
-
-                        SyncPayload? incomingPayload = null;
-                        try
-                        {
-                            incomingPayload = JsonSerializer.Deserialize<SyncPayload>(bodyBytes, _incomingJsonOptions);
-                        }
-                        catch (Exception ex)
-                        {
-                            CrashLogger.LogException(ex, "HttpSyncServer.DeserializePushPayload");
                         }
 
                         if (incomingPayload == null)
@@ -742,7 +751,7 @@ namespace NihongoVocab.SyncService
 
                         var result = await MergeSyncPayloadAsync(incomingPayload);
 
-                        bool hasActualChanges = (result.SyncedWords > 0 || result.SyncedLogs > 0 || result.SyncedLists > 0);
+                        bool hasActualChanges = result.HasChanges;
 
                         // 仅当实际合并了数据变动时，才发送跨进程信号通知主程序 UI 刷新
                         // 严禁在 0 变动的空请求时误发信号，彻底根除桌面端 UI 抽动
@@ -759,15 +768,18 @@ namespace NihongoVocab.SyncService
                             {
                                 try
                                 {
-                                    long ver = await _dbService.GetDataVersionAsync();
+                                    long ver = await _dbService.GetSyncContentVersionAsync();
                                     await BroadcastDataChangedAsync(ver, excludeToken: token);
                                 }
                                 catch { }
                             });
                         }
 
-                        // 立即修剪工作集内存，保证常驻 <30MB
-                        MemoryOptimizer.TrimWorkingSet();
+                        // 仅在大包同步完成后主动压缩工作集内存，避免单条打卡同步时触发阻塞式 Full GC
+                        if (contentLength >= 512 * 1024)
+                        {
+                            MemoryOptimizer.TrimWorkingSet();
+                        }
 
                         await SendHttpJsonAsync(stream, 200, "OK", new
                         {
@@ -833,11 +845,19 @@ namespace NihongoVocab.SyncService
                                 bool.TryParse(enStr, out enabled);
                             }
                         }
-                        _isMaintenanceLocked = enabled;
+                        if (enabled)
+                        {
+                            Interlocked.Exchange(ref _maintenanceLockUntilUnixMs, DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeMilliseconds());
+                            await SyncMergeEngine.WaitForPendingMergeAsync(_dbService, TimeSpan.FromSeconds(5));
+                        }
+                        else
+                        {
+                            Interlocked.Exchange(ref _maintenanceLockUntilUnixMs, 0);
+                        }
                         await SendHttpJsonAsync(stream, 200, "OK", new
                         {
                             status = "ok",
-                            maintenanceMode = _isMaintenanceLocked
+                            maintenanceMode = IsMaintenanceLocked
                         }, reqToken);
                         return;
                     }
@@ -925,7 +945,7 @@ namespace NihongoVocab.SyncService
                     CrashLogger.LogException(ex, "HttpSyncServer.HandleTcpClientAsync");
                     try
                     {
-                        await SendHttpJsonAsync(stream, 500, "Internal Server Error", new { error = "Internal Server Error", message = ex.Message }, CancellationToken.None);
+                        await SendHttpJsonAsync(stream, 500, "Internal Server Error", new { error = "Internal Server Error" }, CancellationToken.None);
                     }
                     catch { }
                 }
@@ -967,19 +987,45 @@ namespace NihongoVocab.SyncService
                (!headers.TryGetValue("Sec-Fetch-Site", out var site) ||
                 site.Equals("none", StringComparison.OrdinalIgnoreCase));
 
-        private static async Task<byte[]?> ReadBodyAsync(NetworkStream stream, byte[] buffered, int bodyOffset,
+        private static bool HasDisallowedBrowserHeaders(IReadOnlyDictionary<string, string> headers)
+            => headers.ContainsKey("Origin") ||
+               (headers.TryGetValue("Sec-Fetch-Site", out var site) &&
+                !site.Equals("none", StringComparison.OrdinalIgnoreCase));
+
+        private static async Task<(bool BodyComplete, T? Data)> ReadJsonBodyAsync<T>(NetworkStream stream, byte[] buffered, int bodyOffset,
             int bufferedLength, int contentLength, CancellationToken ct)
         {
-            byte[] body = new byte[contentLength];
-            int copied = Math.Min(contentLength, Math.Max(0, bufferedLength - bodyOffset));
-            if (copied > 0) Buffer.BlockCopy(buffered, bodyOffset, body, 0, copied);
-            while (copied < contentLength)
+            if (contentLength <= 0) return (false, default);
+            const int chunkSize = 8192;
+            await using var ms = new MemoryStream(Math.Min(contentLength, 65536));
+            int remaining = contentLength;
+            int copied = Math.Min(remaining, Math.Max(0, bufferedLength - bodyOffset));
+            if (copied > 0)
             {
-                int read = await stream.ReadAsync(body, copied, contentLength - copied, ct);
-                if (read <= 0) return null;
-                copied += read;
+                ms.Write(buffered, bodyOffset, copied);
+                remaining -= copied;
             }
-            return body;
+
+            byte[] chunk = new byte[Math.Min(chunkSize, Math.Max(1, remaining))];
+            while (remaining > 0)
+            {
+                int toRead = Math.Min(chunk.Length, remaining);
+                int read = await stream.ReadAsync(chunk, 0, toRead, ct);
+                if (read <= 0) return (false, default);
+                ms.Write(chunk, 0, read);
+                remaining -= read;
+            }
+
+            ms.Position = 0;
+            try
+            {
+                var data = await JsonSerializer.DeserializeAsync<T>(ms, _incomingJsonOptions, ct);
+                return (true, data);
+            }
+            catch (JsonException)
+            {
+                return (false, default);
+            }
         }
 
         private static int FindHeaderEnd(byte[] buffer, int length)
@@ -1011,19 +1057,6 @@ namespace NihongoVocab.SyncService
             if (headers.TryGetValue("X-Sync-Token", out var syncToken) && !string.IsNullOrWhiteSpace(syncToken))
             {
                 return syncToken.Trim();
-            }
-
-            if (!string.IsNullOrWhiteSpace(queryString))
-            {
-                var qParts = queryString.Split('&');
-                foreach (var q in qParts)
-                {
-                    var kv = q.Split('=');
-                    if (kv.Length == 2 && kv[0].Equals("token", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return Uri.UnescapeDataString(kv[1]).Trim();
-                    }
-                }
             }
 
             return null;
@@ -1091,9 +1124,6 @@ namespace NihongoVocab.SyncService
             header.Append($"HTTP/1.1 {statusCode} {statusDescription}\r\n");
             header.Append($"Content-Type: {contentType}\r\n");
             header.Append($"Content-Length: {body.Length}\r\n");
-            header.Append("Access-Control-Allow-Origin: *\r\n");
-            header.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            header.Append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Sync-Token, X-Sync-Pin\r\n");
             header.Append("Connection: close\r\n\r\n");
 
             byte[] headerBytes = Encoding.UTF8.GetBytes(header.ToString());
@@ -1105,639 +1135,11 @@ namespace NihongoVocab.SyncService
             await stream.FlushAsync(ct);
         }
 
-        private async Task<SyncPayload> BuildSyncPayloadAsync(long? since = null)
-        {
-            var lists = await _dbService.GetAllWordListsAsync();
-            var allWords = await _dbService.GetAllWordsAsync();
-            var logs = await _dbService.GetAllReviewLogsAsync();
-            var tombstones = await _dbService.GetAllTombstonesAsync();
+        private Task<SyncPayload> BuildSyncPayloadAsync(long? since = null)
+            => SyncMergeEngine.BuildSyncPayloadAsync(_dbService, since, includeSyncEpoch: true);
 
-            var wordMapById = allWords.ToDictionary(w => w.Id, w => w.Text);
-
-            List<Word> words;
-            if (since.HasValue && since.Value > 0)
-            {
-                var sinceTime = DateTimeOffset.FromUnixTimeMilliseconds(since.Value).LocalDateTime;
-                lists = lists.Where(l => l.UpdatedAt >= sinceTime || l.CreatedAt >= sinceTime).ToList();
-                words = allWords.Where(w => w.MetaUpdatedAt >= sinceTime || w.StateUpdatedAt >= sinceTime || w.CreatedAt >= sinceTime || (w.LastReviewDate.HasValue && w.LastReviewDate.Value >= sinceTime)).ToList();
-                logs = logs.Where(l => l.ReviewDate >= sinceTime).ToList();
-                tombstones = tombstones.Where(t => t.DeletedAt >= sinceTime).ToList();
-            }
-            else
-            {
-                words = allWords;
-            }
-
-            foreach (var w in words)
-            {
-                if (w.StateUpdatedAt == default) w.StateUpdatedAt = w.LastReviewDate ?? w.CreatedAt;
-                if (w.MetaUpdatedAt == default) w.MetaUpdatedAt = w.CreatedAt;
-            }
-
-            foreach (var l in logs)
-            {
-                if (wordMapById.TryGetValue(l.WordId, out var wt))
-                {
-                    l.WordText = wt;
-                }
-            }
-
-            string syncEpoch = "epoch_default";
-            try
-            {
-                syncEpoch = await _dbService.GetSyncEpochAsync();
-            }
-            catch { }
-
-            return new SyncPayload
-            {
-                WordLists = lists,
-                Words = words,
-                ReviewLogs = logs,
-                Tombstones = tombstones,
-                Timestamp = DateTime.Now,
-                DeviceName = Environment.MachineName,
-                SyncEpoch = syncEpoch
-            };
-        }
-
-        private async Task<SyncResult> MergeSyncPayloadAsync(SyncPayload incoming)
-        {
-            // 自动快照：在任何合并执行前对数据库进行原子备份，保留近 10 份快照
-            try
-            {
-                await _dbService.CreateAutomaticBackupAsync();
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "HttpSyncServer.MergeSyncPayloadAsync.CreateAutomaticBackupAsync");
-            }
-
-            using var _ = DatabaseService.SuppressNotifications();
-
-            int updatedWords = 0;
-            int insertedLogs = 0;
-            int syncedLists = 0;
-
-            // 0. 双向应用删除墓碑 (Tombstones)
-            var localTombstones = await _dbService.GetAllTombstonesAsync();
-            var deletedWordTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in localTombstones.Where(t => t.EntityType == "word"))
-            {
-                string k = t.EntityKey.Trim().ToLowerInvariant();
-                if (!deletedWordTimes.TryGetValue(k, out var prev) || t.DeletedAt > prev)
-                    deletedWordTimes[k] = t.DeletedAt;
-            }
-
-            var deletedListTimes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in localTombstones.Where(t => t.EntityType == "word_list"))
-            {
-                string k = t.EntityKey.Trim().ToLowerInvariant();
-                if (!deletedListTimes.TryGetValue(k, out var prev) || t.DeletedAt > prev)
-                    deletedListTimes[k] = t.DeletedAt;
-            }
-
-            var deletedLogKeys = new HashSet<string>(
-                localTombstones.Where(t => t.EntityType == "review_log").Select(t => t.EntityKey.Trim().ToLowerInvariant()),
-                StringComparer.OrdinalIgnoreCase);
-
-            var currentWords = await _dbService.GetAllWordsAsync();
-
-            if (incoming.Tombstones != null && incoming.Tombstones.Count > 0)
-            {
-                var currentListsNow = await _dbService.GetAllWordListsAsync();
-                var currentLogsNow = await _dbService.GetAllReviewLogsAsync();
-
-                var wordIndexByKey = new Dictionary<string, Word>(StringComparer.OrdinalIgnoreCase);
-                foreach (var w in currentWords)
-                {
-                    string k = w.Text.Trim();
-                    if (!string.IsNullOrEmpty(k) && !wordIndexByKey.ContainsKey(k))
-                        wordIndexByKey[k] = w;
-                }
-
-                var listIndexByKey = new Dictionary<string, WordList>(StringComparer.OrdinalIgnoreCase);
-                foreach (var l in currentListsNow)
-                {
-                    string k = l.Name.Trim();
-                    if (!string.IsNullOrEmpty(k) && !listIndexByKey.ContainsKey(k))
-                        listIndexByKey[k] = l;
-                }
-
-                var logIndexByWordAndTime = new Dictionary<string, ReviewLog>(StringComparer.OrdinalIgnoreCase);
-                foreach (var l in currentLogsNow)
-                {
-                    DateTime d = l.ReviewDate.Kind == DateTimeKind.Utc ? l.ReviewDate.ToLocalTime() : l.ReviewDate;
-                    logIndexByWordAndTime[$"{l.WordId}_{d:yyyyMMddHHmmss}"] = l;
-                }
-
-                foreach (var inTomb in incoming.Tombstones)
-                {
-                    string cleanKey = inTomb.EntityKey.Trim().ToLowerInvariant();
-                    DateTime tombDeletedAt = inTomb.DeletedAt.Kind == DateTimeKind.Utc ? inTomb.DeletedAt.ToLocalTime() : inTomb.DeletedAt;
-                    if (inTomb.EntityType == "word")
-                    {
-                        wordIndexByKey.TryGetValue(cleanKey, out var match);
-                        DateTime matchTime = match != null
-                            ? (match.StateUpdatedAt > match.MetaUpdatedAt
-                                ? (match.StateUpdatedAt > match.CreatedAt ? match.StateUpdatedAt : match.CreatedAt)
-                                : (match.MetaUpdatedAt > match.CreatedAt ? match.MetaUpdatedAt : match.CreatedAt))
-                            : default;
-
-                        if (match == null || tombDeletedAt == default || tombDeletedAt >= matchTime.AddSeconds(-1))
-                        {
-                            deletedWordTimes[cleanKey] = tombDeletedAt;
-                            await _dbService.AddTombstoneAsync("word", cleanKey, tombDeletedAt);
-
-                            if (match != null)
-                            {
-                                await _dbService.DeleteWordsAsync(new[] { match.Id });
-                                wordIndexByKey.Remove(cleanKey);
-                            }
-                        }
-                        else
-                        {
-                            deletedWordTimes.Remove(cleanKey);
-                            await _dbService.RemoveTombstoneAsync("word", cleanKey);
-                        }
-                    }
-                    else if (inTomb.EntityType == "word_list")
-                    {
-                        listIndexByKey.TryGetValue(cleanKey, out var match);
-                        DateTime matchTime = match != null ? (match.UpdatedAt > match.CreatedAt ? match.UpdatedAt : match.CreatedAt) : default;
-
-                        if (match == null || tombDeletedAt == default || tombDeletedAt >= matchTime.AddSeconds(-1))
-                        {
-                            deletedListTimes[cleanKey] = tombDeletedAt;
-                            await _dbService.AddTombstoneAsync("word_list", cleanKey, tombDeletedAt);
-
-                            if (match != null)
-                            {
-                                await _dbService.DeleteWordListAsync(match.Id);
-                                listIndexByKey.Remove(cleanKey);
-                            }
-                        }
-                        else
-                        {
-                            deletedListTimes.Remove(cleanKey);
-                            await _dbService.RemoveTombstoneAsync("word_list", cleanKey);
-                        }
-                    }
-                    else if (inTomb.EntityType == "review_log")
-                    {
-                        deletedLogKeys.Add(cleanKey);
-                        await _dbService.AddTombstoneAsync("review_log", cleanKey, tombDeletedAt);
-
-                        int lastUnderscore = cleanKey.LastIndexOf('_');
-                        if (lastUnderscore > 0)
-                        {
-                            string wText = cleanKey.Substring(0, lastUnderscore);
-                            string timeStr = cleanKey.Substring(lastUnderscore + 1);
-                            if (wordIndexByKey.TryGetValue(wText, out var matchWord) &&
-                                logIndexByWordAndTime.TryGetValue($"{matchWord.Id}_{timeStr}", out var matchLog))
-                            {
-                                await _dbService.RevertTodayReviewAsync(matchLog.Id, isSyncRevert: true);
-                                logIndexByWordAndTime.Remove($"{matchWord.Id}_{timeStr}");
-                            }
-                        }
-                    }
-                }
-            }
-
-            currentWords = await _dbService.GetAllWordsAsync();
-            var currentLists = await _dbService.GetAllWordListsAsync();
-
-            // 1. 同步词单 (WordLists)
-            var listMapByName = new Dictionary<string, WordList>(StringComparer.OrdinalIgnoreCase);
-            foreach (var l in currentLists)
-            {
-                string clean = l.Name.Trim();
-                if (!string.IsNullOrEmpty(clean) && !listMapByName.ContainsKey(clean))
-                {
-                    listMapByName[clean] = l;
-                }
-            }
-
-            foreach (var inList in incoming.WordLists)
-            {
-                string cleanName = inList.Name.Trim();
-                if (string.IsNullOrEmpty(cleanName)) continue;
-
-                string lowerListName = cleanName.ToLowerInvariant();
-                if (deletedListTimes.TryGetValue(lowerListName, out var listDelTime))
-                {
-                    DateTime inListTime = inList.UpdatedAt > inList.CreatedAt ? inList.UpdatedAt : inList.CreatedAt;
-                    if (listDelTime == default || listDelTime >= inListTime.AddSeconds(-1))
-                    {
-                        continue;
-                    }
-                    deletedListTimes.Remove(lowerListName);
-                    await _dbService.RemoveTombstoneAsync("word_list", lowerListName);
-                }
-
-                if (!listMapByName.TryGetValue(cleanName, out var localList))
-                {
-                    var newList = await _dbService.CreateWordListAsync(cleanName);
-                    newList.UpdatedAt = inList.UpdatedAt;
-                    await _dbService.UpdateWordListAsync(newList);
-                    listMapByName[cleanName] = newList;
-                    syncedLists++;
-                }
-                else
-                {
-                    if (inList.UpdatedAt > localList.UpdatedAt.AddSeconds(1))
-                    {
-                        localList.UpdatedAt = inList.UpdatedAt;
-                        await _dbService.UpdateWordListAsync(localList);
-                    }
-                }
-            }
-
-            // 2. 双向正交合并单词 (Words)
-            var currentWordMap = new Dictionary<string, Word>(StringComparer.OrdinalIgnoreCase);
-            foreach (var w in currentWords)
-            {
-                string clean = w.Text.Trim();
-                if (!string.IsNullOrEmpty(clean) && !currentWordMap.ContainsKey(clean))
-                {
-                    currentWordMap[clean] = w;
-                }
-            }
-
-            foreach (var inWord in incoming.Words)
-            {
-                string text = inWord.Text.Trim();
-                if (string.IsNullOrEmpty(text)) continue;
-
-                if (inWord.StateUpdatedAt == default) inWord.StateUpdatedAt = inWord.LastReviewDate ?? inWord.CreatedAt;
-                if (inWord.MetaUpdatedAt == default) inWord.MetaUpdatedAt = inWord.CreatedAt;
-
-                string lowerWordKey = text.ToLowerInvariant();
-                if (deletedWordTimes.TryGetValue(lowerWordKey, out var wordDelTime))
-                {
-                    DateTime inWordTime = inWord.MetaUpdatedAt > inWord.CreatedAt ? inWord.MetaUpdatedAt : inWord.CreatedAt;
-                    if (wordDelTime == default || wordDelTime >= inWordTime.AddSeconds(-1))
-                    {
-                        continue;
-                    }
-                    deletedWordTimes.Remove(lowerWordKey);
-                    await _dbService.RemoveTombstoneAsync("word", lowerWordKey);
-                }
-
-                if (currentWordMap.TryGetValue(text, out var localWord))
-                {
-                    bool shouldUpdate = false;
-                    int incomingState = inWord.State == 4 ? (int)WordLearningState.Mastered : inWord.State;
-
-                    if (localWord.StateUpdatedAt == default) localWord.StateUpdatedAt = localWord.LastReviewDate ?? localWord.CreatedAt;
-                    if (localWord.MetaUpdatedAt == default) localWord.MetaUpdatedAt = localWord.CreatedAt;
-
-                    // 维度 1：学习与算法状态合并
-                    // 防御铁律：本地已有学习记录（Reps > 0 或不是新词），绝对禁止被对端尚未学习的初始新词状态（Reps == 0 && State == New）覆盖！
-                    bool localHasProgress = localWord.Reps > 0 || localWord.State != (int)WordLearningState.New;
-                    bool inHasProgress = inWord.Reps > 0 || incomingState != (int)WordLearningState.New;
-
-                    if (incomingState == (int)WordLearningState.Mastered && localWord.State != (int)WordLearningState.Mastered)
-                    {
-                        localWord.State = (int)WordLearningState.Mastered;
-                        localWord.NextReviewDate = null;
-                        if (inWord.Reps > localWord.Reps)
-                        {
-                            localWord.Stability = inWord.Stability;
-                            localWord.Difficulty = inWord.Difficulty;
-                            localWord.Reps = inWord.Reps;
-                            localWord.Lapses = inWord.Lapses;
-                            localWord.LastReviewDate = inWord.LastReviewDate;
-                        }
-                        localWord.StateUpdatedAt = inWord.StateUpdatedAt > localWord.StateUpdatedAt ? inWord.StateUpdatedAt : localWord.StateUpdatedAt;
-                        shouldUpdate = true;
-                    }
-                    else if (inHasProgress && !localHasProgress)
-                    {
-                        // 本地尚未学习，对端已有进度 -> 全量采纳对端学习进度
-                        localWord.State = incomingState;
-                        localWord.Stability = inWord.Stability;
-                        localWord.Difficulty = inWord.Difficulty;
-                        localWord.Reps = inWord.Reps;
-                        localWord.Lapses = inWord.Lapses;
-                        localWord.LastReviewDate = inWord.LastReviewDate;
-                        localWord.NextReviewDate = inWord.NextReviewDate;
-                        localWord.StateUpdatedAt = inWord.StateUpdatedAt;
-                        shouldUpdate = true;
-                    }
-                    else if (inHasProgress && localHasProgress)
-                    {
-                        // 双端均有复习进度：采纳更高复习次数或更新时间戳
-                        if (inWord.StateUpdatedAt > localWord.StateUpdatedAt.AddSeconds(1) || inWord.Reps > localWord.Reps)
-                        {
-                            localWord.State = incomingState;
-                            localWord.Stability = inWord.Stability;
-                            localWord.Difficulty = inWord.Difficulty;
-                            localWord.Reps = Math.Max(localWord.Reps, inWord.Reps);
-                            localWord.Lapses = Math.Max(localWord.Lapses, inWord.Lapses);
-                            localWord.LastReviewDate = (inWord.LastReviewDate.HasValue && localWord.LastReviewDate.HasValue)
-                                ? (inWord.LastReviewDate > localWord.LastReviewDate ? inWord.LastReviewDate : localWord.LastReviewDate)
-                                : (inWord.LastReviewDate ?? localWord.LastReviewDate);
-                            localWord.NextReviewDate = inWord.NextReviewDate ?? localWord.NextReviewDate;
-                            localWord.StateUpdatedAt = inWord.StateUpdatedAt;
-                            shouldUpdate = true;
-                        }
-                    }
-
-                    // 维度 2：词单归属与元数据合并，由 MetaUpdatedAt 独立裁决
-                    // 防御铁律：远端若没有词单（WordListName 为空），且本地有词单，绝不轻易清空本地词单，除非远端经历明确移出词单操作
-                    bool inHasList = !string.IsNullOrWhiteSpace(inWord.WordListName);
-                    bool localHasList = localWord.IsInList && (!string.IsNullOrWhiteSpace(localWord.WordListName) || localWord.WordListId.HasValue);
-
-                    if (inHasList)
-                    {
-                        if (listMapByName.TryGetValue(inWord.WordListName!.Trim(), out var mappedList))
-                        {
-                            if (localWord.WordListId != mappedList.Id || localWord.WordListName != mappedList.Name || !localWord.IsInList)
-                            {
-                                localWord.WordListId = mappedList.Id;
-                                localWord.WordListName = mappedList.Name;
-                                localWord.IsInList = true;
-                                localWord.MetaUpdatedAt = inWord.MetaUpdatedAt > localWord.MetaUpdatedAt ? inWord.MetaUpdatedAt : localWord.MetaUpdatedAt;
-                                shouldUpdate = true;
-                            }
-                        }
-                    }
-                    else if (localHasList)
-                    {
-                        bool isExplicitUnlist = inWord.MetaUpdatedAt > inWord.CreatedAt.AddSeconds(2) &&
-                                                inWord.MetaUpdatedAt > localWord.MetaUpdatedAt.AddSeconds(1);
-                        if (isExplicitUnlist)
-                        {
-                            localWord.WordListId = null;
-                            localWord.WordListName = null;
-                            localWord.IsInList = false;
-                            localWord.MetaUpdatedAt = inWord.MetaUpdatedAt;
-                            shouldUpdate = true;
-                        }
-                    }
-
-                    if (shouldUpdate)
-                    {
-                        await _dbService.UpdateWordAsync(localWord);
-                        updatedWords++;
-                    }
-                }
-                else
-                {
-                    int? targetListId = null;
-                    string? targetListName = null;
-                    if (!string.IsNullOrEmpty(inWord.WordListName) &&
-                        listMapByName.TryGetValue(inWord.WordListName.Trim(), out var mappedList))
-                    {
-                        targetListId = mappedList.Id;
-                        targetListName = mappedList.Name;
-                    }
-
-                    inWord.State = inWord.State == 4 ? (int)WordLearningState.Mastered : inWord.State;
-                    if (inWord.State == (int)WordLearningState.Mastered)
-                    {
-                        inWord.NextReviewDate = null;
-                    }
-                    inWord.WordListId = targetListId;
-                    inWord.WordListName = targetListName;
-                    inWord.IsInList = targetListId.HasValue;
-                    inWord.Id = 0; // 自增主键安全重置
-                    await _dbService.AddWordAsync(inWord);
-                    currentWordMap[text] = inWord;
-                    updatedWords++;
-                }
-            }
-
-            // 3. 增量追加或同日幂等合并打卡复习日志
-            var existingLogs = await _dbService.GetAllReviewLogsAsync();
-            var existingLogsByKey = new Dictionary<string, ReviewLog>(StringComparer.OrdinalIgnoreCase);
-            var existingLogsByWordDay = new Dictionary<string, ReviewLog>(StringComparer.OrdinalIgnoreCase);
-            foreach (var l in existingLogs)
-            {
-                DateTime localDate = l.ReviewDate.Kind == DateTimeKind.Utc ? l.ReviewDate.ToLocalTime() : l.ReviewDate;
-                DateTime logicalDay = FsrsEngine.GetLogicalDate(localDate);
-                string k = $"{l.WordId}_{localDate:yyyyMMddHHmmss}";
-                string dayK = $"{l.WordId}_{logicalDay:yyyyMMdd}";
-                existingLogsByKey[k] = l;
-                if (!existingLogsByWordDay.TryGetValue(dayK, out var prevDayLog) || localDate >= prevDayLog.ReviewDate)
-                {
-                    existingLogsByWordDay[dayK] = l;
-                }
-            }
-
-            var refreshedWords = await _dbService.GetAllWordsAsync();
-            var wordIdMapByText = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var w in refreshedWords)
-            {
-                string clean = w.Text.Trim();
-                if (!string.IsNullOrEmpty(clean) && !wordIdMapByText.ContainsKey(clean))
-                {
-                    wordIdMapByText[clean] = w.Id;
-                }
-            }
-
-            var inWordTextById = new Dictionary<int, string>();
-            foreach (var w in incoming.Words)
-            {
-                string clean = w.Text.Trim();
-                if (!string.IsNullOrEmpty(clean) && !inWordTextById.ContainsKey(w.Id))
-                {
-                    inWordTextById[w.Id] = clean;
-                }
-            }
-
-            foreach (var inLog in incoming.ReviewLogs)
-            {
-                // 优先从 inLog 自带的 WordText 获取，降级从 inWordTextById 获取，杜绝增量过滤时因缺词丢弃日志
-                string? wordText = !string.IsNullOrWhiteSpace(inLog.WordText)
-                    ? inLog.WordText.Trim()
-                    : (inWordTextById.TryGetValue(inLog.WordId, out var wt) ? wt : null);
-
-                if (string.IsNullOrEmpty(wordText)) continue;
-
-                if (!wordIdMapByText.TryGetValue(wordText, out var localWordId)) continue;
-
-                string cleanWordKey = wordText.ToLowerInvariant();
-                if (deletedWordTimes.ContainsKey(cleanWordKey)) continue;
-
-                DateTime localReviewDate = inLog.ReviewDate.Kind == DateTimeKind.Utc ? inLog.ReviewDate.ToLocalTime() : inLog.ReviewDate;
-                inLog.ReviewDate = localReviewDate;
-                DateTime logicalReviewDay = FsrsEngine.GetLogicalDate(localReviewDate);
-                string timeStr = localReviewDate.ToString("yyyyMMddHHmmss");
-                string dayStr = logicalReviewDay.ToString("yyyyMMdd");
-
-                string tombKey = $"{cleanWordKey}_{timeStr}";
-                if (deletedLogKeys.Contains(tombKey)) continue;
-
-                string key = $"{localWordId}_{timeStr}";
-                string dayKey = $"{localWordId}_{dayStr}";
-
-                if (existingLogsByKey.TryGetValue(key, out var existingLog))
-                {
-                    if (existingLog.Rating != inLog.Rating ||
-                        (inLog.StabilityAfter > 0 && Math.Abs(existingLog.StabilityAfter - inLog.StabilityAfter) > 0.0001) ||
-                        (inLog.DifficultyAfter > 0 && Math.Abs(existingLog.DifficultyAfter - inLog.DifficultyAfter) > 0.0001))
-                    {
-                        existingLog.Rating = inLog.Rating;
-                        if (inLog.StabilityBefore > 0) existingLog.StabilityBefore = inLog.StabilityBefore;
-                        if (inLog.StabilityAfter > 0) existingLog.StabilityAfter = inLog.StabilityAfter;
-                        if (inLog.DifficultyBefore > 0) existingLog.DifficultyBefore = inLog.DifficultyBefore;
-                        if (inLog.DifficultyAfter > 0) existingLog.DifficultyAfter = inLog.DifficultyAfter;
-                        if (inLog.State > 0) existingLog.State = inLog.State;
-                        if (inLog.ElapsedDays > 0) existingLog.ElapsedDays = inLog.ElapsedDays;
-                        if (inLog.ScheduledDays > 0) existingLog.ScheduledDays = inLog.ScheduledDays;
-                        await _dbService.UpdateReviewLogAsync(existingLog);
-                    }
-                }
-                else if (existingLogsByWordDay.TryGetValue(dayKey, out var sameDayLog))
-                {
-                    // 同一逻辑日打卡：以较新记录为准更新参数，严禁伪造删除墓碑
-                    DateTime existingLocalDate = sameDayLog.ReviewDate.Kind == DateTimeKind.Utc
-                        ? sameDayLog.ReviewDate.ToLocalTime()
-                        : sameDayLog.ReviewDate;
-
-                    if (localReviewDate >= existingLocalDate)
-                    {
-                        sameDayLog.ReviewDate = localReviewDate;
-                        sameDayLog.Rating = inLog.Rating;
-                        if (inLog.StabilityBefore > 0) sameDayLog.StabilityBefore = inLog.StabilityBefore;
-                        if (inLog.StabilityAfter > 0) sameDayLog.StabilityAfter = inLog.StabilityAfter;
-                        if (inLog.DifficultyBefore > 0) sameDayLog.DifficultyBefore = inLog.DifficultyBefore;
-                        if (inLog.DifficultyAfter > 0) sameDayLog.DifficultyAfter = inLog.DifficultyAfter;
-                        sameDayLog.State = inLog.State;
-                        sameDayLog.ElapsedDays = inLog.ElapsedDays;
-                        sameDayLog.ScheduledDays = inLog.ScheduledDays;
-                        await _dbService.UpdateReviewLogAsync(sameDayLog);
-                        existingLogsByKey[key] = sameDayLog;
-                    }
-                }
-                else
-                {
-                    inLog.WordId = localWordId;
-                    inLog.Id = 0;
-                    await _dbService.AddReviewLogAsync(inLog);
-                    existingLogsByKey[key] = inLog;
-                    existingLogsByWordDay[dayKey] = inLog;
-                    insertedLogs++;
-                }
-            }
-
-            // 4. 复习日志与 FSRS 状态重演自愈
-            var allLogs = await _dbService.GetAllReviewLogsAsync();
-            var logsByWordId = allLogs
-                .GroupBy(l => l.WordId)
-                .ToDictionary(g => g.Key, g => g.OrderBy(l => l.ReviewDate).ThenBy(l => l.Id).ToList());
-            var wordsToCheck = await _dbService.GetAllWordsAsync();
-
-            foreach (var w in wordsToCheck)
-            {
-                // 关键自愈门禁：只要该词在数据库中拥有打卡记录，就必须纳入检验与自愈，绝不能因为 w.State == New 而跳过！
-                if (logsByWordId.TryGetValue(w.Id, out var wLogs) && wLogs.Count > 0)
-                {
-                    bool needsReplay = w.Reps != wLogs.Count || w.State == (int)WordLearningState.New || w.Lapses != wLogs.Count(l => l.Rating == 1);
-                    if (!needsReplay)
-                    {
-                        for (int i = 1; i < wLogs.Count; i++)
-                        {
-                            if (Math.Abs(wLogs[i].StabilityBefore - wLogs[i - 1].StabilityAfter) > 0.001)
-                            {
-                                needsReplay = true;
-                                break;
-                            }
-                        }
-                        var lastL = wLogs[wLogs.Count - 1];
-                        if (lastL.StabilityAfter > 0 && Math.Abs(w.Stability - lastL.StabilityAfter) > 0.001)
-                        {
-                            needsReplay = true;
-                        }
-                    }
-
-                    if (needsReplay)
-                    {
-                        var simWord = new Word
-                        {
-                            Id = w.Id,
-                            Text = w.Text,
-                            CreatedAt = w.CreatedAt,
-                            State = (int)WordLearningState.New,
-                            Stability = 0.0,
-                            Difficulty = 0.0,
-                            Reps = 0,
-                            Lapses = 0,
-                            LastReviewDate = null
-                        };
-
-                        foreach (var rLog in wLogs)
-                        {
-                            int rPreState = simWord.State;
-                            double rPreS = simWord.Stability;
-                            double rPreD = simWord.Difficulty;
-                            int rElapsed = simWord.Reps == 0
-                                ? 0
-                                : (int)Math.Round(FsrsEngine.GetCalendarElapsedDays(simWord.LastReviewDate ?? w.CreatedAt, rLog.ReviewDate));
-                            var (rNewS, rNewD, rNext) = FsrsEngine.Review(simWord, rLog.Rating, rLog.ReviewDate);
-                            int rSched = Math.Max(1, (int)Math.Round((rNext.Date - FsrsEngine.GetLogicalDate(rLog.ReviewDate)).TotalDays));
-
-                            if (Math.Abs(rLog.StabilityBefore - rPreS) > 0.001 ||
-                                Math.Abs(rLog.StabilityAfter - rNewS) > 0.001 ||
-                                Math.Abs(rLog.DifficultyBefore - rPreD) > 0.001 ||
-                                Math.Abs(rLog.DifficultyAfter - rNewD) > 0.001)
-                            {
-                                rLog.StabilityBefore = rPreS;
-                                rLog.DifficultyBefore = rPreD;
-                                rLog.StabilityAfter = rNewS;
-                                rLog.DifficultyAfter = rNewD;
-                                rLog.State = rPreState;
-                                rLog.ElapsedDays = rElapsed;
-                                rLog.ScheduledDays = rSched;
-                                await _dbService.UpdateReviewLogAsync(rLog);
-                            }
-
-                            simWord.Stability = rNewS;
-                            simWord.Difficulty = rNewD;
-                            simWord.LastReviewDate = rLog.ReviewDate;
-                            simWord.NextReviewDate = rNext;
-                            simWord.Reps += 1;
-                            if (rLog.Rating == 1) simWord.Lapses += 1;
-                            simWord.State = (rLog.Rating == 1 || simWord.Reps < 2)
-                                ? (int)WordLearningState.Learning
-                                : (int)WordLearningState.Review;
-                        }
-
-                        w.Reps = simWord.Reps;
-                        w.Lapses = simWord.Lapses;
-                        w.Stability = simWord.Stability;
-                        w.Difficulty = simWord.Difficulty;
-                        w.LastReviewDate = simWord.LastReviewDate;
-                        w.StateUpdatedAt = simWord.LastReviewDate ?? DateTime.Now;
-                        if (w.State == (int)WordLearningState.Mastered)
-                        {
-                            w.NextReviewDate = null;
-                        }
-                        else
-                        {
-                            w.State = simWord.State;
-                            w.NextReviewDate = simWord.NextReviewDate;
-                        }
-                        await _dbService.UpdateWordAsync(w);
-                    }
-                }
-            }
-
-            await _dbService.CleanupExpiredTombstonesAsync(90);
-            var latestTombstones = await _dbService.GetAllTombstonesAsync();
-
-            return new SyncResult
-            {
-                Success = true,
-                Message = "同步成功完成",
-                SyncedLists = syncedLists,
-                SyncedWords = updatedWords,
-                SyncedLogs = insertedLogs,
-                Tombstones = latestTombstones
-            };
-        }
+        private Task<SyncResult> MergeSyncPayloadAsync(SyncPayload incoming)
+            => SyncMergeEngine.MergeSyncPayloadAsync(_dbService, incoming);
 
         public void Stop()
         {

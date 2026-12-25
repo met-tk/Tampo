@@ -163,7 +163,27 @@
                 </StackPanel>
             </Border>
 
-            <!-- 3. 运行日志 -->
+            <!-- 3. 独立查词 -->
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                    CornerRadius="8" Padding="16">
+                <StackPanel Spacing="16">
+                    <TextBlock x:Name="SectionYomitanTextBlock" Text="独立查词" FontWeight="SemiBold" FontSize="14"/>
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="YomitanMiddleClickLabelTextBlock" Text="中键点击单词后自动查词" FontSize="13" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="YomitanMiddleClickDescTextBlock" Text="在单词列表、学习记录和详情中的可点击单词上按鼠标中键，打开软件内置查词窗口。关闭后恢复中键复制。" FontSize="11" Opacity="0.5" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ToggleSwitch x:Name="YomitanMiddleClickToggleSwitch" Grid.Column="1" Toggled="YomitanMiddleClickToggleSwitch_Toggled"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 4. 运行日志 -->
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
                     CornerRadius="8" Padding="16">
@@ -564,7 +584,7 @@
                 <StackPanel Spacing="8">
                     <TextBlock x:Name="SectionAboutTextBlock" Text="关于 Tampo" FontWeight="SemiBold" FontSize="14"/>
                     <StackPanel Spacing="4" Margin="0,2,0,0">
-                        <TextBlock x:Name="AboutVersionTextBlock" Text="版本: v1.5.3 (Windows App SDK / WinUI 3)" FontSize="12" Opacity="0.7"/>
+                        <TextBlock x:Name="AboutVersionTextBlock" Text="版本: v1.6.3 (Windows App SDK / WinUI 3)" FontSize="12" Opacity="0.7"/>
                         <TextBlock x:Name="AboutArchTextBlock" Text="架构: x64 Self-Contained 独立部署" FontSize="12" Opacity="0.7"/>
                         <TextBlock x:Name="AboutEngineTextBlock" Text="算法引擎: FSRS v4.5 (Free Spaced Repetition Scheduler)" FontSize="12" Opacity="0.7"/>
                         

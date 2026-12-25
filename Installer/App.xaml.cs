@@ -15,11 +15,19 @@ namespace NihongoVocab.Installer
             string processName = Process.GetCurrentProcess().ProcessName;
             bool isUninstall = e.Args.Any(a => string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase))
                                || processName.IndexOf("uninstall", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool isQuiet = e.Args.Any(a => string.Equals(a, "--quiet", StringComparison.OrdinalIgnoreCase));
 
             if (isUninstall)
             {
-                var uninstallWnd = new UninstallWindow();
-                uninstallWnd.Show();
+                var uninstallWnd = new UninstallWindow(isQuiet);
+                if (isQuiet)
+                {
+                    uninstallWnd.RunQuietAndShutdown();
+                }
+                else
+                {
+                    uninstallWnd.Show();
+                }
             }
             else
             {

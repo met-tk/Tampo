@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace NihongoVocab.Services
@@ -16,6 +17,7 @@ namespace NihongoVocab.Services
 
         private readonly DatabaseService _databaseService;
         private readonly ConcurrentDictionary<string, string> _cache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _isLoaded = false;
 
         public UserPreferenceService(DatabaseService databaseService)
@@ -82,13 +84,19 @@ namespace NihongoVocab.Services
             _cache[key] = value;
             _ = Task.Run(async () =>
             {
+                await _writeLock.WaitAsync();
                 try
                 {
-                    await _databaseService.SetPreferenceAsync(key, value);
+                    string latest = _cache.TryGetValue(key, out var current) ? current : value;
+                    await _databaseService.SetPreferenceAsync(key, latest);
                 }
                 catch (Exception ex)
                 {
                     CrashLogger.LogException(ex, $"UserPreferenceService.Set({key})");
+                }
+                finally
+                {
+                    _writeLock.Release();
                 }
             });
         }

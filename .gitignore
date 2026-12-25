@@ -74,3 +74,6 @@ scratch_gh_code.txt
 .nuget_appdata/
 
 .mimosa/
+
+# Local third-party reference extension (not part of repo/release)
+yomitan*/

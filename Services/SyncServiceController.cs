@@ -30,16 +30,27 @@ namespace NihongoVocab.Services
         private static readonly string StopUrl = $"http://127.0.0.1:{DefaultHttpPort}/api/control/stop";
 
         private readonly HttpClient _httpClient;
+        private readonly string _autostartRegistryKey;
+        private readonly string _autostartValueName;
         private string? _cachedExecutablePath;
 
         public event Action<bool>? ServiceStatusChanged;
 
-        public SyncServiceController(HttpClient? httpClient = null)
+        public SyncServiceController(
+            HttpClient? httpClient = null,
+            string? autostartRegistryKey = null,
+            string? autostartValueName = null)
         {
             _httpClient = httpClient ?? new HttpClient
             {
                 Timeout = TimeSpan.FromSeconds(3)
             };
+            _autostartRegistryKey = string.IsNullOrWhiteSpace(autostartRegistryKey)
+                ? AutostartRegistryKey
+                : autostartRegistryKey;
+            _autostartValueName = string.IsNullOrWhiteSpace(autostartValueName)
+                ? AutostartValueName
+                : autostartValueName;
         }
 
         /// <summary>
@@ -360,9 +371,9 @@ namespace NihongoVocab.Services
 
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(AutostartRegistryKey, false);
+                using var key = Registry.CurrentUser.OpenSubKey(_autostartRegistryKey, false);
                 if (key == null) return false;
-                var value = key.GetValue(AutostartValueName);
+                var value = key.GetValue(_autostartValueName);
                 return value != null;
             }
             catch (Exception ex)
@@ -382,10 +393,10 @@ namespace NihongoVocab.Services
 
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(AutostartRegistryKey, true);
+                using var key = Registry.CurrentUser.OpenSubKey(_autostartRegistryKey, true);
                 if (key == null)
                 {
-                    CrashLogger.LogMessage($"无法打开注册表项：{AutostartRegistryKey}", "ERROR");
+                    CrashLogger.LogMessage($"无法打开注册表项：{_autostartRegistryKey}", "ERROR");
                     return false;
                 }
 
@@ -394,11 +405,11 @@ namespace NihongoVocab.Services
                     string exePath = GetExecutablePath();
                     // 严格包裹双引号，防止路径包含空格时被 Windows 解析截断
                     string command = $"\"{exePath}\"";
-                    key.SetValue(AutostartValueName, command, RegistryValueKind.String);
+                    key.SetValue(_autostartValueName, command, RegistryValueKind.String);
                 }
                 else
                 {
-                    key.DeleteValue(AutostartValueName, false);
+                    key.DeleteValue(_autostartValueName, false);
                 }
 
                 return true;

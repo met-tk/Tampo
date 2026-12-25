@@ -26,7 +26,7 @@ namespace NihongoVocab.Views
             CardsRepeater.ContextRequested += CardBorder_ContextRequested;
 
             this.Loaded += StudyPage_Loaded;
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+            this.Unloaded += StudyPage_Unloaded;
             UpdateLocalizedStrings();
         }
 
@@ -37,7 +37,14 @@ namespace NihongoVocab.Views
 
         private void UpdateLocalizedStrings()
         {
+            ViewModel.RefreshLanguage();
             var loc = LocalizationService.Instance;
+            if (StudyEmptyText != null) StudyEmptyText.Text = loc.GetString("StudyEmpty", "词库为空");
+            if (StudyNoneDueText != null) StudyNoneDueText.Text = loc.GetString("StudyNoneDue", "当前范围暂无到期词");
+            if (StudyWriteError != null) StudyWriteError.Text = loc.GetString("StudyWriteError", "未能保存，请重新评分");
+            if (StudyReadError != null) StudyReadError.Text = loc.GetString("StudyReadError", "读取失败");
+            SetActionName(RetryStudy, loc.GetString("StudyRetry", "重新加载"));
+            SetActionName(ImportWords, loc.GetString("NavImport", "导入"));
 
             if (PageTitleTextBlock != null) PageTitleTextBlock.Text = loc.GetString("NavStudy", "开始学习");
             if (ListFilterLabelTextBlock != null) ListFilterLabelTextBlock.Text = loc.GetString("LabelStudyScope", "学习范围:");
@@ -51,10 +58,16 @@ namespace NihongoVocab.Views
 
             if (ImmersiveButton != null)
             {
-                ToolTipService.SetToolTip(ImmersiveButton, _isImmersive
+                SetActionName(ImmersiveButton, _isImmersive
                     ? loc.GetString("TooltipExitImmersiveMode", "退出沉浸式模式")
                     : loc.GetString("TooltipImmersiveMode", "沉浸式模式"));
             }
+        }
+
+        private static void SetActionName(Button button, string name)
+        {
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, name);
+            ToolTipService.SetToolTip(button, name);
         }
 
         private bool _isImmersive = false;
@@ -75,7 +88,7 @@ namespace NihongoVocab.Views
                 if (TopTitlePanel != null) TopTitlePanel.Visibility = Visibility.Collapsed;
                 if (FilterControlPanel != null) FilterControlPanel.Visibility = Visibility.Collapsed;
                 if (ImmersiveIcon != null) ImmersiveIcon.Glyph = "\uE73F";
-                if (ImmersiveButton != null) ToolTipService.SetToolTip(ImmersiveButton, loc.GetString("TooltipExitImmersiveMode", "退出沉浸式模式"));
+                if (ImmersiveButton != null) SetActionName(ImmersiveButton, loc.GetString("TooltipExitImmersiveMode", "退出沉浸式模式"));
                 if (BackgroundGrid != null) BackgroundGrid.Padding = new Thickness(14, 10, 14, 10);
                 mainWindow?.SetImmersiveMode(true, "Study");
             }
@@ -84,7 +97,7 @@ namespace NihongoVocab.Views
                 if (TopTitlePanel != null) TopTitlePanel.Visibility = Visibility.Visible;
                 if (FilterControlPanel != null) FilterControlPanel.Visibility = Visibility.Visible;
                 if (ImmersiveIcon != null) ImmersiveIcon.Glyph = "\uE740";
-                if (ImmersiveButton != null) ToolTipService.SetToolTip(ImmersiveButton, loc.GetString("TooltipImmersiveMode", "沉浸式模式"));
+                if (ImmersiveButton != null) SetActionName(ImmersiveButton, loc.GetString("TooltipImmersiveMode", "沉浸式模式"));
                 if (BackgroundGrid != null) BackgroundGrid.Padding = new Thickness(24);
                 mainWindow?.SetImmersiveMode(false);
             }
@@ -103,28 +116,38 @@ namespace NihongoVocab.Views
         {
             base.OnNavigatedTo(e);
 
-            try
-            {
-                await ViewModel.EnsureAvailableListsAsync();
-
-                if (ViewModel.Cards.Count > 0 || ViewModel.CompletedCount > 0 || ViewModel.LapsedCount > 0)
-                {
-                    await ViewModel.SyncSessionQueueAsync();
-                }
-                else
-                {
-                    await ViewModel.LoadSessionAsync(ViewModel.SelectedList?.Id);
-                }
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "StudyPage.OnNavigatedTo");
-            }
+            await ViewModel.SyncSessionQueueAsync();
         }
+
+        private void OnDataChanged()
+        {
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                if (_isPageLoaded && !ViewModel.IsSubmitting) await ViewModel.SyncSessionQueueAsync();
+            });
+        }
+
+        private async void RetryStudy_Click(object sender, RoutedEventArgs e)
+            => await ViewModel.SyncSessionQueueAsync();
+
+        private void ImportWords_Click(object sender, RoutedEventArgs e)
+            => App.MainWindowInstance?.OpenImportPage();
 
         private void StudyPage_Loaded(object sender, RoutedEventArgs e)
         {
             _isPageLoaded = true;
+            DatabaseService.DataChanged -= OnDataChanged;
+            DatabaseService.DataChanged += OnDataChanged;
+            LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+            UpdateLocalizedStrings();
+        }
+
+        private void StudyPage_Unloaded(object sender, RoutedEventArgs e)
+        {
+            _isPageLoaded = false;
+            DatabaseService.DataChanged -= OnDataChanged;
+            LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
         }
 
         private void ListFilterComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -164,6 +187,10 @@ namespace NihongoVocab.Views
                 {
                     if (pointerPoint.Properties.IsMiddleButtonPressed)
                     {
+                        if (MiddleClickLookupService.TryOpen(card.Word.Text))
+                        {
+                            return;
+                        }
                         ClipboardHelper.CopyText(card.Word.Text);
                     }
                     else if (pointerPoint.Properties.IsRightButtonPressed)

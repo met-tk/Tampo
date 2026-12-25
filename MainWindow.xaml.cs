@@ -17,6 +17,7 @@ namespace NihongoVocab
         private IntPtr _hwnd = IntPtr.Zero;
         private const uint SubclassId = 1001;
         private string _currentImmersiveContext = "Study";
+        private YomitanLookupWindow? _yomitanLookupWindow;
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         private struct POINT
@@ -98,6 +99,8 @@ namespace NihongoVocab
             this.Closed += (s, e) =>
             {
                 LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                try { _yomitanLookupWindow?.Close(); } catch { }
+                _yomitanLookupWindow = null;
                 ReleaseWindowSubclass();
                 ReleaseNativeIcons();
                 CrashLogger.LogInfo("MainWindow.Closed event fired!");
@@ -604,6 +607,38 @@ private void InitWindowSubclass()
             }
         }
 
+        private void YomitanLookupButton_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
+        {
+            OpenYomitanLookupWindow();
+        }
+
+        internal void OpenYomitanLookupWindow(string? query = null)
+        {
+            try
+            {
+                if (_yomitanLookupWindow == null)
+                {
+                    _yomitanLookupWindow = new YomitanLookupWindow();
+                }
+                _yomitanLookupWindow.Activate();
+                if (!string.IsNullOrWhiteSpace(query))
+                {
+                    _yomitanLookupWindow.SetQuery(query);
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "MainWindow.OpenYomitanLookupWindow");
+            }
+        }
+
+        internal void NotifyYomitanLookupClosed(YomitanLookupWindow window)
+        {
+            if (ReferenceEquals(_yomitanLookupWindow, window)) _yomitanLookupWindow = null;
+        }
+
+        internal void OpenImportPage() => NavView.SelectedItem = NavItemImport;
+
         private void NavigateTo(string tag)
         {
             if (IsImmersiveMode)
@@ -643,26 +678,39 @@ private void InitWindowSubclass()
             }
         }
 
+        public void ApplyLoadedPreferences()
+        {
+            try
+            {
+                string savedTheme = UserPreferenceService.Instance.Get("App_Theme", "Default");
+                ElementTheme targetTheme = ElementTheme.Default;
+                if (Enum.TryParse<ElementTheme>(savedTheme, out var parsedTheme))
+                {
+                    targetTheme = parsedTheme;
+                }
+
+                if (this.Content is FrameworkElement rootElem)
+                {
+                    rootElem.RequestedTheme = targetTheme;
+                }
+                UpdateTitleBarTheme(targetTheme);
+
+                if (!IsImmersiveMode && NavView != null)
+                {
+                    double savedWidth = UserPreferenceService.Instance.GetDouble("NavPane_Width", 200);
+                    NavView.OpenPaneLength = Math.Clamp(savedWidth, 160, 360);
+                    UpdateNavPaneSplitter();
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "MainWindow.ApplyLoadedPreferences");
+            }
+        }
+
         private void OnLanguageChanged(object? sender, EventArgs e)
         {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                UpdateLocalizedStrings();
-
-                // 语言切换后对当前活动页面进行整体无缝重新导航刷新（设置页自身有独立响应机制，避免重导航打断操作）
-                var currentType = ContentFrame.CurrentSourcePageType;
-                if (currentType != null && currentType != typeof(SettingsPage))
-                {
-                    try
-                    {
-                        ContentFrame.Navigate(currentType, null, new Microsoft.UI.Xaml.Media.Animation.SuppressNavigationTransitionInfo());
-                    }
-                    catch (Exception ex)
-                    {
-                        CrashLogger.LogException(ex, "MainWindow.OnLanguageChanged.RefreshPage");
-                    }
-                }
-            });
+            DispatcherQueue.TryEnqueue(UpdateLocalizedStrings);
         }
 
         private void UpdateLocalizedStrings()
@@ -679,6 +727,13 @@ private void InitWindowSubclass()
             if (NavTextRecentStudy != null) NavTextRecentStudy.Text = loc.GetString("NavRecentStudy", "最近学习");
             if (NavTextActivity != null) NavTextActivity.Text = loc.GetString("NavActivity", "日历");
             if (NavTextAnalytics != null) NavTextAnalytics.Text = loc.GetString("NavAnalytics", "记忆分析");
+            if (YomitanLookupButton != null)
+            {
+                string lookupTitle = loc.GetString("YomitanLookupTitle", "Yomitan 查词");
+                if (YomitanLookupButtonText != null) YomitanLookupButtonText.Text = lookupTitle;
+                ToolTipService.SetToolTip(YomitanLookupButton, lookupTitle);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(YomitanLookupButton, lookupTitle);
+            }
 
             if (NavView?.SettingsItem is NavigationViewItem settingsItem)
             {

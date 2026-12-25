@@ -176,13 +176,17 @@ namespace NihongoVocab.ViewModels
             }
         }
 
+        private int _searchVersion;
+
         [RelayCommand]
         public async Task SearchAsync()
         {
+            int myVersion = System.Threading.Interlocked.Increment(ref _searchVersion);
             try
             {
                 int? listId = SelectedOption?.Id;
                 var words = await _databaseService.SearchWordsAsync(SearchQuery, listId);
+                if (myVersion != _searchVersion) return;
 
                 int commonCount = Math.Min(SearchResults.Count, words.Count);
                 for (int i = 0; i < commonCount; i++)

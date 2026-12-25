@@ -26,6 +26,13 @@ class SettingsDialog extends StatefulWidget {
 class _SettingsDialogState extends State<SettingsDialog> {
   final ThemeService _themeService = ThemeService.instance;
   final TtsService _ttsService = TtsService.instance;
+  late Future<String> _cacheSizeFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _cacheSizeFuture = _ttsService.getCacheSizeFormatted();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -244,7 +251,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         ),
                         const Divider(height: 1),
                         FutureBuilder<String>(
-                          future: _ttsService.getCacheSizeFormatted(),
+                          future: _cacheSizeFuture,
                           builder: (context, snapshot) {
                             final sizeStr = snapshot.data ?? '计算中...';
                             return ListTile(
@@ -268,7 +275,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                       ),
                                     );
                                   }
-                                  setState(() {});
+                                  if (mounted) {
+                                    setState(() {
+                                      _cacheSizeFuture = _ttsService.getCacheSizeFormatted();
+                                    });
+                                  }
                                 },
                                 child: const Text('立即清空', style: TextStyle(fontSize: 12)),
                               ),
@@ -421,7 +432,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     child: Column(
                       children: [
                         Text(
-                          'Tampo Android v1.5.2',
+                          'Tampo Android v1.5.4',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w500,
@@ -642,126 +653,136 @@ class _SettingsDialogState extends State<SettingsDialog> {
     );
   }
 
-  void _showEditApiDialog(TtsApiItem api) {
+  Future<void> _showEditApiDialog(TtsApiItem api) async {
     final nameCtrl = TextEditingController(text: api.name);
     final urlCtrl = TextEditingController(text: api.urlTemplate);
 
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('编辑 API: ${api.name}'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '支持使用 {reading} 或 {text} 作为日语词汇占位符',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'API 名称',
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                border: OutlineInputBorder(),
+    try {
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('编辑 API: ${api.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '支持使用 {reading} / {text} / {kanji} / {kana} 作为日语词汇占位符',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: urlCtrl,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'URL 请求模板',
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                border: OutlineInputBorder(),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'API 名称',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(),
+                ),
               ),
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              const SizedBox(height: 10),
+              TextField(
+                controller: urlCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'URL 请求模板',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(),
+                ),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final name = nameCtrl.text.trim();
+                final url = urlCtrl.text.trim();
+                if (name.isNotEmpty && url.isNotEmpty) {
+                  await _ttsService.updateApi(api.id, name, url);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) setState(() {});
+                }
+              },
+              child: const Text('保存修改'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final name = nameCtrl.text.trim();
-              final url = urlCtrl.text.trim();
-              if (name.isNotEmpty && url.isNotEmpty) {
-                await _ttsService.updateApi(api.id, name, url);
-                if (ctx.mounted) Navigator.pop(ctx);
-                setState(() {});
-              }
-            },
-            child: const Text('保存修改'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      nameCtrl.dispose();
+      urlCtrl.dispose();
+    }
   }
 
-  void _showAddApiDialog() {
+  Future<void> _showAddApiDialog() async {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController(
       text: 'https://example.com/tts?lang=ja&text={reading}',
     );
 
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加自定义 TTS API'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '支持使用 {reading} 或 {text} 作为日语词汇占位符',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'API 名称 (如: 某某翻译 TTS)',
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                border: OutlineInputBorder(),
+    try {
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('添加自定义 TTS API'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '支持使用 {reading} / {text} / {kanji} / {kana} 作为日语词汇占位符',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: urlCtrl,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                labelText: 'URL 请求模板',
-                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                border: OutlineInputBorder(),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'API 名称 (如: 某某翻译 TTS)',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(),
+                ),
               ),
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              const SizedBox(height: 10),
+              TextField(
+                controller: urlCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'URL 请求模板',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  border: OutlineInputBorder(),
+                ),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final name = nameCtrl.text.trim();
+                final url = urlCtrl.text.trim();
+                if (name.isNotEmpty && url.isNotEmpty) {
+                  await _ttsService.addApi(name, url);
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) setState(() {});
+                }
+              },
+              child: const Text('保存'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final name = nameCtrl.text.trim();
-              final url = urlCtrl.text.trim();
-              if (name.isNotEmpty && url.isNotEmpty) {
-                await _ttsService.addApi(name, url);
-                if (ctx.mounted) Navigator.pop(ctx);
-                setState(() {});
-              }
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      nameCtrl.dispose();
+      urlCtrl.dispose();
+    }
   }
 
   void _showClearDatabaseDialog() {

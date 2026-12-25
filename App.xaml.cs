@@ -58,12 +58,13 @@ namespace NihongoVocab
             Services[typeof(PresetManager)] = presetManager;
             Services[typeof(LocalizationService)] = LocalizationService.Instance;
             Services[typeof(WebExportService)] = webExportService;
+            Services[typeof(StandaloneDictionaryService)] = new StandaloneDictionaryService();
 
             // ViewModels
             Services[typeof(ImportViewModel)] = new ImportViewModel(dbService, presetManager);
             Services[typeof(WordListViewModel)] = new WordListViewModel(dbService, webExportService);
             Services[typeof(AllWordsViewModel)] = new AllWordsViewModel(dbService);
-            Services[typeof(StudyViewModel)] = new StudyViewModel(dbService);
+            Services[typeof(StudyViewModel)] = new StudyViewModel(dbService, () => SoundService.Instance.PlayStudyMarkSound());
             Services[typeof(TodayStudyViewModel)] = new TodayStudyViewModel(dbService);
             Services[typeof(RecentStudyViewModel)] = new RecentStudyViewModel(dbService);
             Services[typeof(ActivityCalendarViewModel)] = new ActivityCalendarViewModel(dbService);
@@ -121,16 +122,19 @@ namespace NihongoVocab
                         var pref = GetService<UserPreferenceService>();
                         await pref.LoadAllAsync();
                         FsrsEngine.DayRolloverHour = Math.Clamp(pref.GetInt("App_DayRolloverHour", 4), 0, 6);
+                        DatabaseService.IsAutoSyncOnStudyEnabled = pref.GetBool("Sync_AutoSyncOnStudy", true);
                         CrashLogger.LogInfo("UserPreferenceService.LoadAllAsync completed");
 
                         string savedLang = pref.Get("App_Language", "zh-CN");
-                        if (!string.IsNullOrEmpty(savedLang) && savedLang != LocalizationService.Instance.CurrentLanguage)
+                        UIThreadDispatcher?.TryEnqueue(() =>
                         {
-                            UIThreadDispatcher?.TryEnqueue(() =>
+                            GetService<SettingsViewModel>().ReloadFromPreferences();
+                            _mainWindow?.ApplyLoadedPreferences();
+                            if (!string.IsNullOrEmpty(savedLang) && savedLang != LocalizationService.Instance.CurrentLanguage)
                             {
                                 LocalizationService.Instance.SetLanguage(savedLang);
-                            });
-                        }
+                            }
+                        });
 
                         // 启动跨进程数据同步事件监听器，感知后台守护服务推送的数据变动并即时刷新 UI
                         if (OperatingSystem.IsWindows())

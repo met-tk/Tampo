@@ -36,9 +36,11 @@ namespace NihongoVocab.Services
 
         private static readonly Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogOpenedEventArgs> _dialogOpenedHandler = (s, e) =>
         {
+            ApplyResponsiveSizing(s, s.XamlRoot);
             ApplySmokeLayer(s);
             s.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
+                ApplyResponsiveSizing(s, s.XamlRoot);
                 ApplySmokeLayer(s);
             });
         };
@@ -46,9 +48,11 @@ namespace NihongoVocab.Services
         {
             if (s is ContentDialog cd)
             {
+                ApplyResponsiveSizing(cd, cd.XamlRoot);
                 ApplySmokeLayer(cd);
                 cd.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                 {
+                    ApplyResponsiveSizing(cd, cd.XamlRoot);
                     ApplySmokeLayer(cd);
                 });
             }
@@ -56,6 +60,16 @@ namespace NihongoVocab.Services
         private static readonly Windows.Foundation.TypedEventHandler<FrameworkElement, object> _dialogThemeChangedHandler = (s, e) =>
         {
             if (s is ContentDialog cd) ApplySmokeLayer(cd);
+        };
+        private static readonly Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosedEventArgs> _dialogClosedHandler = (s, e) =>
+        {
+            if (s is ContentDialog cd)
+            {
+                cd.Loaded -= _dialogLoadedHandler;
+                cd.Opened -= _dialogOpenedHandler;
+                cd.ActualThemeChanged -= _dialogThemeChangedHandler;
+                cd.Closed -= _dialogClosedHandler;
+            }
         };
 
         /// <summary>
@@ -84,15 +98,11 @@ namespace NihongoVocab.Services
                 dialog.Opened += _dialogOpenedHandler;
                 dialog.ActualThemeChanged -= _dialogThemeChangedHandler;
                 dialog.ActualThemeChanged += _dialogThemeChangedHandler;
+                dialog.Closed -= _dialogClosedHandler;
+                dialog.Closed += _dialogClosedHandler;
 
-                dialog.Closed += (s, e) =>
-                {
-                    dialog.Loaded -= _dialogLoadedHandler;
-                    dialog.Opened -= _dialogOpenedHandler;
-                    dialog.ActualThemeChanged -= _dialogThemeChangedHandler;
-                };
-
-                // 立即执行一次遮罩画刷设置
+                // 立即执行一次响应式尺寸约束与遮罩画刷设置
+                ApplyResponsiveSizing(dialog, dialog.XamlRoot);
                 ApplySmokeLayer(dialog);
             }
             catch (Exception ex)
@@ -100,6 +110,71 @@ namespace NihongoVocab.Services
                 CrashLogger.LogException(ex, "DialogHelper.ApplyTheme");
             }
             return dialog;
+        }
+
+        /// <summary>
+        /// 按宿主 XamlRoot 实际尺寸动态约束 ContentDialog 最大/最小宽高，避免窄窗下二级弹窗超宽被截断
+        /// </summary>
+        public static void ApplyResponsiveSizing(ContentDialog dialog, XamlRoot? xamlRoot = null)
+        {
+            if (dialog == null) return;
+            try
+            {
+                var root = xamlRoot ?? dialog.XamlRoot;
+                if (root == null || root.Size.Width <= 0 || root.Size.Height <= 0) return;
+
+                double maxWidth = Math.Max(240d, Math.Floor(root.Size.Width - 24d));
+                double maxHeight = Math.Max(220d, Math.Floor(root.Size.Height - 24d));
+                double minWidth = Math.Min(320d, maxWidth);
+
+                dialog.Resources["ContentDialogMinWidth"] = minWidth;
+                dialog.Resources["ContentDialogMaxWidth"] = maxWidth;
+                dialog.Resources["ContentDialogMaxHeight"] = maxHeight;
+                if (maxWidth < 380d)
+                {
+                    dialog.Resources["ContentDialogPadding"] = new Thickness(16);
+                }
+
+                dialog.MaxWidth = maxWidth;
+                dialog.MaxHeight = maxHeight;
+
+                ApplyResponsiveSizingToVisualTree(dialog, minWidth, maxWidth, maxHeight);
+                var popups = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root);
+                if (popups != null)
+                {
+                    foreach (var popup in popups)
+                    {
+                        if (popup?.Child != null)
+                        {
+                            ApplyResponsiveSizingToVisualTree(popup.Child, minWidth, maxWidth, maxHeight);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "DialogHelper.ApplyResponsiveSizing");
+            }
+        }
+
+        private static void ApplyResponsiveSizingToVisualTree(DependencyObject parent, double minWidth, double maxWidth, double maxHeight)
+        {
+            if (parent == null) return;
+            int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+                if (child is FrameworkElement fe && (fe.Name == "BackgroundElement" || fe.Name == "DialogSpace"))
+                {
+                    fe.MaxWidth = maxWidth;
+                    fe.MaxHeight = maxHeight;
+                    if (fe.MinWidth > minWidth)
+                    {
+                        fe.MinWidth = minWidth;
+                    }
+                }
+                ApplyResponsiveSizingToVisualTree(child, minWidth, maxWidth, maxHeight);
+            }
         }
 
         /// <summary>

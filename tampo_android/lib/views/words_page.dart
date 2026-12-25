@@ -1,7 +1,8 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+
 import '../models/word_models.dart';
 import '../services/db_service.dart';
 import '../services/event_service.dart';
@@ -9,6 +10,7 @@ import '../services/fsrs_engine.dart';
 import '../services/tts_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/word_progress_bg.dart';
+import '../widgets/tts_auto_toggle_action.dart';
 
 class WordsPage extends StatefulWidget {
   const WordsPage({super.key});
@@ -66,32 +68,41 @@ class _WordsPageState extends State<WordsPage> {
     final int token = ++_loadToken;
     setState(() => _isLoading = true);
     try {
-      final lists = await _db.getAllWordLists();
-      if (_selectedListId != null && !lists.any((l) => l.id == _selectedListId)) {
-        _selectedListId = null;
-      }
-
       int? stateFilter;
       bool? archivedFilter;
 
-      if (_selectedCategory == 'newWord') stateFilter = 0;
-      if (_selectedCategory == 'learning') stateFilter = 1;
-      if (_selectedCategory == 'review') stateFilter = 2;
-      if (_selectedCategory == 'mastered') stateFilter = WordLearningState.mastered.value;
-      if (_selectedCategory == 'unarchived') archivedFilter = false;
-      if (_selectedCategory == 'archived') archivedFilter = true;
+      if (_selectedCategory == 'newWord') {
+        stateFilter = 0;
+      }
+      if (_selectedCategory == 'learning') {
+        stateFilter = 1;
+      }
+      if (_selectedCategory == 'review') {
+        stateFilter = 2;
+      }
+      if (_selectedCategory == 'mastered') {
+        stateFilter = WordLearningState.mastered.value;
+      }
+      if (_selectedCategory == 'unarchived') {
+        archivedFilter = false;
+      }
+      if (_selectedCategory == 'archived') {
+        archivedFilter = true;
+      }
 
-      final words = await _db.searchWords(
-        _searchCtrl.text,
+      final snapshot = await _db.getWordsPageSnapshot(
+        query: _searchCtrl.text,
         listId: _selectedListId,
         stateFilter: stateFilter,
         archivedFilter: archivedFilter,
       );
-
-      final counts = await _db.getCategoryCounts(
-        listId: _selectedListId,
-        query: _searchCtrl.text,
-      );
+      final lists = snapshot.lists;
+      final words = snapshot.words;
+      final counts = snapshot.categoryCounts;
+      if (_selectedListId != null &&
+          !lists.any((l) => l.id == _selectedListId)) {
+        _selectedListId = null;
+      }
 
       if (mounted && token == _loadToken) {
         setState(() {
@@ -112,13 +123,23 @@ class _WordsPageState extends State<WordsPage> {
   }
 
   int _calculateRetentionPercent(Word word) {
-    if (word.state == WordLearningState.mastered.value) return 100;
-    if (word.state == WordLearningState.newWord.value || word.reps == 0) return 0;
-    if (word.stability <= 0) return 0;
+    if (word.state == WordLearningState.mastered.value) {
+      return 100;
+    }
+    if (word.state == WordLearningState.newWord.value || word.reps == 0) {
+      return 0;
+    }
+    if (word.stability <= 0) {
+      return 0;
+    }
 
     final now = DateTime.now();
     final lastDate = word.lastReviewDate ?? word.createdAt;
-    final double r = FsrsEngine.calculateRetrievability(word.stability, lastDate, now);
+    final double r = FsrsEngine.calculateRetrievability(
+      word.stability,
+      lastDate,
+      now,
+    );
     return (r * 100).round().clamp(0, 100);
   }
 
@@ -143,7 +164,10 @@ class _WordsPageState extends State<WordsPage> {
   Future<void> _handleBatchMaster() async {
     if (_selectedWordIds.isEmpty) return;
     final count = _selectedWordIds.length;
-    await _db.updateWordsStateBatch(_selectedWordIds.toList(), WordLearningState.mastered);
+    await _db.updateWordsStateBatch(
+      _selectedWordIds.toList(),
+      WordLearningState.mastered,
+    );
     setState(() {
       _isSelectionMode = false;
       _selectedWordIds.clear();
@@ -169,7 +193,10 @@ class _WordsPageState extends State<WordsPage> {
         title: const Text('批量重学确认'),
         content: Text('确定将已勾选的 $count 个单词重置为未学习吗？\n所有记忆与复习进度将被重置。'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('确认重学'),
@@ -209,16 +236,35 @@ class _WordsPageState extends State<WordsPage> {
         );
       }
     } else if (action == 'relearn') {
-      await _db.relearnWordsBatch([word.id]);
-      DataEventService.instance.notify('words_changed');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已将「${word.text}」重置为未学习 (重学)'),
-            duration: const Duration(seconds: 1),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) => AlertDialog(
+          title: const Text('确认重学'),
+          content: Text('确定将「${word.text}」重置为未学习吗？\n所有记忆与复习进度将被重置。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dCtx, false),
+              child: const Text('取消'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dCtx, true),
+              child: const Text('确认重学'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) {
+        await _db.relearnWordsBatch([word.id]);
+        DataEventService.instance.notify('words_changed');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('已将「${word.text}」重置为未学习 (重学)'),
+              duration: const Duration(seconds: 1),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
       }
     } else if (action == 'delete') {
       final confirmed = await showDialog<bool>(
@@ -274,36 +320,62 @@ class _WordsPageState extends State<WordsPage> {
             children: [
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
-                child: Text('选择或新建目标词单', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                child: Text(
+                  '选择或新建目标词单',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
               ),
               const Divider(height: 1),
               ListTile(
-                leading: const Icon(Icons.add_circle_outline, color: Colors.blue),
-                title: const Text('新建词单并添加', style: TextStyle(color: Colors.blue, fontWeight: FontWeight.w600)),
+                leading: const Icon(
+                  Icons.add_circle_outline,
+                  color: Colors.blue,
+                ),
+                title: const Text(
+                  '新建词单并添加',
+                  style: TextStyle(
+                    color: Colors.blue,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 onTap: () async {
                   final nameCtrl = TextEditingController();
-                  final newName = await showDialog<String>(
-                    context: ctx,
-                    builder: (dCtx) => AlertDialog(
-                      title: const Text('新建词单'),
-                      content: TextField(
-                        controller: nameCtrl,
-                        autofocus: true,
-                        decoration: const InputDecoration(hintText: '输入词单名称 (如: N1考前冲刺)'),
-                      ),
-                      actions: [
-                        TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('取消')),
-                        ElevatedButton(
-                          onPressed: () => Navigator.pop(dCtx, nameCtrl.text.trim()),
-                          child: const Text('创建'),
+                  String? newName;
+                  try {
+                    newName = await showDialog<String>(
+                      context: ctx,
+                      builder: (dCtx) => AlertDialog(
+                        title: const Text('新建词单'),
+                        content: TextField(
+                          controller: nameCtrl,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            hintText: '输入词单名称 (如: N1考前冲刺)',
+                          ),
                         ),
-                      ],
-                    ),
-                  );
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dCtx),
+                            child: const Text('取消'),
+                          ),
+                          ElevatedButton(
+                            onPressed: () =>
+                                Navigator.pop(dCtx, nameCtrl.text.trim()),
+                            child: const Text('创建'),
+                          ),
+                        ],
+                      ),
+                    );
+                  } finally {
+                    nameCtrl.dispose();
+                  }
                   if (newName != null && newName.isNotEmpty) {
                     final created = await _db.createWordList(newName);
                     if (ctx.mounted) {
-                      Navigator.pop(ctx, {'id': created.id, 'name': created.name});
+                      Navigator.pop(ctx, {
+                        'id': created.id,
+                        'name': created.name,
+                      });
                     }
                   }
                 },
@@ -319,8 +391,15 @@ class _WordsPageState extends State<WordsPage> {
                       return ListTile(
                         leading: const Icon(Icons.folder_outlined),
                         title: Text(l.name),
-                        trailing: Text('${l.wordCount} 词', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                        onTap: () => Navigator.pop(ctx, {'id': l.id, 'name': l.name}),
+                        trailing: Text(
+                          '${l.wordCount} 词',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey,
+                          ),
+                        ),
+                        onTap: () =>
+                            Navigator.pop(ctx, {'id': l.id, 'name': l.name}),
                       );
                     },
                   ),
@@ -383,9 +462,15 @@ class _WordsPageState extends State<WordsPage> {
         title: const Text('批量彻底删除'),
         content: Text('确定从词库中彻底删除已勾选的 $count 个单词及其所有复习记录吗？\n此操作将同步至电脑端并无法撤销。'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('彻底删除'),
           ),
@@ -424,40 +509,22 @@ class _WordsPageState extends State<WordsPage> {
                 onPressed: _toggleSelectionMode,
               )
             : null,
-        title: Text(_isSelectionMode ? '已选择 ${_selectedWordIds.length} 项' : '词库'),
+        title: Text(
+          _isSelectionMode ? '已选择 ${_selectedWordIds.length} 项' : '词库',
+        ),
         actions: [
           // 自动发音切换按钮
-          ValueListenableBuilder<bool>(
-            valueListenable: TtsService.instance.autoEnabledNotifier,
-            builder: (context, isAuto, _) {
-              return IconButton(
-                icon: Icon(
-                  isAuto ? Icons.volume_up : Icons.volume_off_outlined,
-                  size: 20,
-                ),
-                tooltip: isAuto ? '自动发音：已开启' : '自动发音：已关闭',
-                onPressed: () {
-                  TtsService.instance.toggleAutoEnabled();
-                  HapticFeedback.lightImpact();
-                  ScaffoldMessenger.of(context).clearSnackBars();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        TtsService.instance.isAutoEnabled ? '已开启自动发音' : '已关闭自动发音',
-                      ),
-                      duration: const Duration(seconds: 1),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                },
-              );
-            },
+          const TtsAutoToggleAction(
+            enabledMessage: '已开启自动发音',
+            disabledMessage: '已关闭自动发音',
           ),
           if (_isSelectionMode) ...[
             TextButton(
               onPressed: _toggleSelectAll,
               child: Text(
-                _selectedWordIds.length == _words.length && _words.isNotEmpty ? '取消全选' : '全选',
+                _selectedWordIds.length == _words.length && _words.isNotEmpty
+                    ? '取消全选'
+                    : '全选',
                 style: TextStyle(
                   color: theme.colorScheme.primary,
                   fontWeight: FontWeight.bold,
@@ -501,16 +568,23 @@ class _WordsPageState extends State<WordsPage> {
                                 },
                               )
                             : null,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 8),
+                        contentPadding: const EdgeInsets.symmetric(
+                          vertical: 0,
+                          horizontal: 8,
+                        ),
                         filled: true,
                         fillColor: theme.cardTheme.color,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(8),
-                          borderSide: BorderSide(color: theme.colorScheme.outline),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.outline,
+                          ),
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(8),
-                          borderSide: BorderSide(color: theme.colorScheme.outline),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.outline,
+                          ),
                         ),
                       ),
                     ),
@@ -533,16 +607,29 @@ class _WordsPageState extends State<WordsPage> {
                         value: _selectedListId,
                         isExpanded: true,
                         icon: const Icon(Icons.arrow_drop_down, size: 18),
-                        style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurface),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurface,
+                        ),
                         items: [
                           const DropdownMenuItem<int?>(
                             value: null,
-                            child: Text('全部词单', style: TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis),
+                            child: Text(
+                              '全部词单',
+                              style: TextStyle(fontSize: 12),
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
-                          ..._wordLists.map((l) => DropdownMenuItem<int?>(
-                                value: l.id,
-                                child: Text('${l.name} (${l.wordCount})', style: const TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis),
-                              )),
+                          ..._wordLists.map(
+                            (l) => DropdownMenuItem<int?>(
+                              value: l.id,
+                              child: Text(
+                                '${l.name} (${l.wordCount})',
+                                style: const TextStyle(fontSize: 12),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ),
                         ],
                         onChanged: (val) {
                           setState(() => _selectedListId = val);
@@ -588,7 +675,10 @@ class _WordsPageState extends State<WordsPage> {
                 : RefreshIndicator(
                     onRefresh: () async {
                       if (SyncService.instance.isPairedNotifier.value) {
-                        await SyncService.instance.performSync(isAuto: false, triggerReason: 'pull_to_refresh');
+                        await SyncService.instance.performSync(
+                          isAuto: false,
+                          triggerReason: 'pull_to_refresh',
+                        );
                       }
                       await _loadData();
                     },
@@ -602,11 +692,18 @@ class _WordsPageState extends State<WordsPage> {
                                   child: Column(
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
-                                      Icon(Icons.inventory_2_outlined, size: 48, color: theme.hintColor),
+                                      Icon(
+                                        Icons.inventory_2_outlined,
+                                        size: 48,
+                                        color: theme.hintColor,
+                                      ),
                                       const SizedBox(height: 12),
                                       Text(
                                         '暂无符合条件的单词',
-                                        style: TextStyle(color: theme.hintColor, fontSize: 13),
+                                        style: TextStyle(
+                                          color: theme.hintColor,
+                                          fontSize: 13,
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -616,9 +713,13 @@ class _WordsPageState extends State<WordsPage> {
                           )
                         : ListView.separated(
                             physics: const AlwaysScrollableScrollPhysics(),
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 8,
+                            ),
                             itemCount: _words.length,
-                            separatorBuilder: (context, index) => const SizedBox(height: 8),
+                            separatorBuilder: (context, index) =>
+                                const SizedBox(height: 8),
                             itemBuilder: (context, index) {
                               final word = _words[index];
                               return _buildWordCard(word);
@@ -652,7 +753,9 @@ class _WordsPageState extends State<WordsPage> {
           color: isSelected ? theme.colorScheme.primary : Colors.transparent,
           borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: isSelected ? theme.colorScheme.primary : theme.colorScheme.outline,
+            color: isSelected
+                ? theme.colorScheme.primary
+                : theme.colorScheme.outline,
           ),
         ),
         child: Text(
@@ -660,7 +763,9 @@ class _WordsPageState extends State<WordsPage> {
           style: TextStyle(
             fontSize: 12,
             fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
-            color: isSelected ? theme.colorScheme.onPrimary : theme.colorScheme.onSurface,
+            color: isSelected
+                ? theme.colorScheme.onPrimary
+                : theme.colorScheme.onSurface,
           ),
         ),
       ),
@@ -691,24 +796,17 @@ class _WordsPageState extends State<WordsPage> {
           }
         }
       },
-      onLongPress: () {
-        Clipboard.setData(ClipboardData(text: word.text));
-        HapticFeedback.mediumImpact();
-        ScaffoldMessenger.of(context).clearSnackBars();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已复制「${word.text}」到剪贴板'),
-            duration: const Duration(seconds: 1),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      },
+      onLongPress: () => copyWordWithSnackBar(context, word.text),
       child: Container(
         decoration: BoxDecoration(
-          color: isChecked ? theme.colorScheme.primary.withValues(alpha: 0.08) : theme.cardTheme.color,
+          color: isChecked
+              ? theme.colorScheme.primary.withValues(alpha: 0.08)
+              : theme.cardTheme.color,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: isChecked ? theme.colorScheme.primary : theme.colorScheme.outline,
+            color: isChecked
+                ? theme.colorScheme.primary
+                : theme.colorScheme.outline,
           ),
         ),
         child: Stack(
@@ -744,32 +842,50 @@ class _WordsPageState extends State<WordsPage> {
                       children: [
                         Text(
                           word.text,
-                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                         const SizedBox(height: 4),
                         Row(
                           children: [
                             Text(
                               '导入于 $dateStr',
-                              style: TextStyle(fontSize: 11, color: theme.hintColor),
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: theme.hintColor,
+                              ),
                             ),
                             const SizedBox(width: 8),
                             Text(
                               '复习 ${word.reps} 次',
-                              style: TextStyle(fontSize: 11, color: theme.hintColor),
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: theme.hintColor,
+                              ),
                             ),
-                            if (word.wordListName != null && word.wordListName!.isNotEmpty) ...[
+                            if (word.wordListName != null &&
+                                word.wordListName!.isNotEmpty) ...[
                               const SizedBox(width: 8),
                               Flexible(
                                 child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 1,
+                                  ),
                                   decoration: BoxDecoration(
-                                    color: theme.colorScheme.outline.withValues(alpha: 0.2),
+                                    color: theme.colorScheme.outline.withValues(
+                                      alpha: 0.2,
+                                    ),
                                     borderRadius: BorderRadius.circular(4),
                                   ),
                                   child: Text(
                                     word.wordListName!,
-                                    style: TextStyle(fontSize: 10, color: theme.hintColor),
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: theme.hintColor,
+                                    ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -794,16 +910,22 @@ class _WordsPageState extends State<WordsPage> {
                       ),
                     ),
                     child: PopupMenuButton<String>(
+                      enabled: !_isSelectionMode,
                       tooltip: '更改状态或删除',
                       offset: const Offset(0, 32),
-                      onSelected: (action) => _handleWordMenuAction(word, action),
+                      onSelected: (action) =>
+                          _handleWordMenuAction(word, action),
                       itemBuilder: (context) => [
                         PopupMenuItem<String>(
                           value: 'mastered',
                           height: 38,
                           child: Row(
                             children: [
-                              Icon(Icons.verified_outlined, size: 16, color: theme.colorScheme.primary),
+                              Icon(
+                                Icons.verified_outlined,
+                                size: 16,
+                                color: theme.colorScheme.primary,
+                              ),
                               const SizedBox(width: 8),
                               const Text('掌握', style: TextStyle(fontSize: 12)),
                             ],
@@ -814,7 +936,11 @@ class _WordsPageState extends State<WordsPage> {
                           height: 38,
                           child: Row(
                             children: [
-                              Icon(Icons.replay_outlined, size: 16, color: theme.colorScheme.onSurface),
+                              Icon(
+                                Icons.replay_outlined,
+                                size: 16,
+                                color: theme.colorScheme.onSurface,
+                              ),
                               const SizedBox(width: 8),
                               const Text('重学', style: TextStyle(fontSize: 12)),
                             ],
@@ -825,15 +951,28 @@ class _WordsPageState extends State<WordsPage> {
                           height: 38,
                           child: Row(
                             children: [
-                              Icon(Icons.delete_outline, size: 16, color: Colors.red),
+                              Icon(
+                                Icons.delete_outline,
+                                size: 16,
+                                color: Colors.red,
+                              ),
                               SizedBox(width: 8),
-                              Text('删除', style: TextStyle(fontSize: 12, color: Colors.red)),
+                              Text(
+                                '删除',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.red,
+                                ),
+                              ),
                             ],
                           ),
                         ),
                       ],
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
                         decoration: BoxDecoration(
                           color: theme.cardTheme.color,
                           borderRadius: BorderRadius.circular(4),
@@ -851,7 +990,11 @@ class _WordsPageState extends State<WordsPage> {
                               ),
                             ),
                             const SizedBox(width: 2),
-                            Icon(Icons.arrow_drop_down, size: 14, color: theme.hintColor),
+                            Icon(
+                              Icons.arrow_drop_down,
+                              size: 14,
+                              color: theme.hintColor,
+                            ),
                           ],
                         ),
                       ),
@@ -885,7 +1028,9 @@ class _WordsPageState extends State<WordsPage> {
                 icon: const Icon(Icons.playlist_add, size: 18),
                 label: const Text('添加进词单', style: TextStyle(fontSize: 13)),
                 style: OutlinedButton.styleFrom(
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
                   padding: const EdgeInsets.symmetric(vertical: 10),
                 ),
                 onPressed: hasSelection ? _handleBatchAddToList : null,
@@ -894,8 +1039,13 @@ class _WordsPageState extends State<WordsPage> {
             const SizedBox(width: 8),
             OutlinedButton(
               style: OutlinedButton.styleFrom(
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 10,
+                  horizontal: 12,
+                ),
               ),
               onPressed: hasSelection ? _handleBatchRemoveFromList : null,
               child: const Text('移出词单', style: TextStyle(fontSize: 13)),
@@ -917,7 +1067,11 @@ class _WordsPageState extends State<WordsPage> {
                   height: 38,
                   child: Row(
                     children: [
-                      Icon(Icons.verified_outlined, size: 16, color: theme.colorScheme.primary),
+                      Icon(
+                        Icons.verified_outlined,
+                        size: 16,
+                        color: theme.colorScheme.primary,
+                      ),
                       const SizedBox(width: 8),
                       const Text('批量掌握', style: TextStyle(fontSize: 12)),
                     ],
@@ -928,7 +1082,11 @@ class _WordsPageState extends State<WordsPage> {
                   height: 38,
                   child: Row(
                     children: [
-                      Icon(Icons.refresh, size: 16, color: theme.colorScheme.primary),
+                      Icon(
+                        Icons.refresh,
+                        size: 16,
+                        color: theme.colorScheme.primary,
+                      ),
                       const SizedBox(width: 8),
                       const Text('批量重学', style: TextStyle(fontSize: 12)),
                     ],
@@ -941,17 +1099,25 @@ class _WordsPageState extends State<WordsPage> {
                     children: [
                       Icon(Icons.delete_outline, size: 16, color: Colors.red),
                       SizedBox(width: 8),
-                      Text('批量删除', style: TextStyle(fontSize: 12, color: Colors.red)),
+                      Text(
+                        '批量删除',
+                        style: TextStyle(fontSize: 12, color: Colors.red),
+                      ),
                     ],
                   ),
                 ),
               ],
               child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 12),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 9,
+                  horizontal: 12,
+                ),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
-                    color: hasSelection ? theme.colorScheme.primary : theme.disabledColor,
+                    color: hasSelection
+                        ? theme.colorScheme.primary
+                        : theme.disabledColor,
                   ),
                   color: hasSelection
                       ? theme.colorScheme.primary.withValues(alpha: 0.08)
@@ -963,7 +1129,9 @@ class _WordsPageState extends State<WordsPage> {
                     Icon(
                       Icons.bookmarks_outlined,
                       size: 16,
-                      color: hasSelection ? theme.colorScheme.primary : theme.disabledColor,
+                      color: hasSelection
+                          ? theme.colorScheme.primary
+                          : theme.disabledColor,
                     ),
                     const SizedBox(width: 4),
                     Text(
@@ -971,14 +1139,18 @@ class _WordsPageState extends State<WordsPage> {
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
-                        color: hasSelection ? theme.colorScheme.primary : theme.disabledColor,
+                        color: hasSelection
+                            ? theme.colorScheme.primary
+                            : theme.disabledColor,
                       ),
                     ),
                     const SizedBox(width: 2),
                     Icon(
                       Icons.arrow_drop_down,
                       size: 16,
-                      color: hasSelection ? theme.colorScheme.primary : theme.disabledColor,
+                      color: hasSelection
+                          ? theme.colorScheme.primary
+                          : theme.disabledColor,
                     ),
                   ],
                 ),

@@ -12,10 +12,7 @@ enum WordLearningState {
 
   static WordLearningState fromInt(int val) {
     if (val == 4) return WordLearningState.mastered;
-    return WordLearningState.values.firstWhere(
-      (e) => e.value == val,
-      orElse: () => WordLearningState.newWord,
-    );
+    return WordLearningState.values.firstWhere((e) => e.value == val, orElse: () => WordLearningState.newWord);
   }
 
   String get displayName {
@@ -70,9 +67,9 @@ class Word {
     this.nextReviewDate,
     DateTime? stateUpdatedAt,
     DateTime? metaUpdatedAt,
-  })  : createdAt = createdAt ?? DateTime.now(),
-        stateUpdatedAt = stateUpdatedAt ?? lastReviewDate ?? createdAt ?? DateTime.now(),
-        metaUpdatedAt = metaUpdatedAt ?? createdAt ?? DateTime.now();
+  }) : createdAt = createdAt ?? DateTime.now(),
+       stateUpdatedAt = stateUpdatedAt ?? lastReviewDate ?? createdAt ?? DateTime.now(),
+       metaUpdatedAt = metaUpdatedAt ?? createdAt ?? DateTime.now();
 
   WordLearningState get learningState => WordLearningState.fromInt(state);
 
@@ -110,16 +107,11 @@ class Word {
   }
 
   Map<String, dynamic> toSyncMap() {
-    return {
-      ...toMap(),
-      'isInList': isInList,
-    };
+    return {...toMap(), 'isInList': isInList};
   }
 
   factory Word.fromMap(Map<String, dynamic> map) {
-    DateTime? cDate = map['createdAt'] != null
-        ? DateTime.tryParse(map['createdAt'].toString())?.toLocal()
-        : null;
+    DateTime? cDate = map['createdAt'] != null ? DateTime.tryParse(map['createdAt'].toString())?.toLocal() : null;
     DateTime? lrDate = map['lastReviewDate'] != null
         ? DateTime.tryParse(map['lastReviewDate'].toString())?.toLocal()
         : null;
@@ -132,16 +124,22 @@ class Word {
       text: map['text']?.toString() ?? '',
       createdAt: cDate ?? epochZero,
       isInList: map['isInList'] == 1 || map['isInList'] == true,
-      wordListId: map['wordListId'] is int
-          ? map['wordListId']
-          : int.tryParse(map['wordListId']?.toString() ?? ''),
+      wordListId: map['wordListId'] is int ? map['wordListId'] : int.tryParse(map['wordListId']?.toString() ?? ''),
       wordListName: map['wordListName']?.toString(),
       state: (() {
         final raw = map['state'] is int ? map['state'] as int : int.tryParse(map['state']?.toString() ?? '') ?? 0;
         return raw == 4 ? WordLearningState.mastered.value : raw;
       })(),
-      stability: (map['stability'] is num ? (map['stability'] as num).toDouble() : double.tryParse(map['stability']?.toString() ?? '')) ?? 0.0,
-      difficulty: (map['difficulty'] is num ? (map['difficulty'] as num).toDouble() : double.tryParse(map['difficulty']?.toString() ?? '')) ?? 0.0,
+      stability:
+          (map['stability'] is num
+              ? (map['stability'] as num).toDouble()
+              : double.tryParse(map['stability']?.toString() ?? '')) ??
+          0.0,
+      difficulty:
+          (map['difficulty'] is num
+              ? (map['difficulty'] as num).toDouble()
+              : double.tryParse(map['difficulty']?.toString() ?? '')) ??
+          0.0,
       reps: map['reps'] is int ? map['reps'] : int.tryParse(map['reps']?.toString() ?? '') ?? 0,
       lapses: map['lapses'] is int ? map['lapses'] : int.tryParse(map['lapses']?.toString() ?? '') ?? 0,
       lastReviewDate: lrDate,
@@ -166,14 +164,9 @@ class WordList {
   DateTime updatedAt;
   int wordCount;
 
-  WordList({
-    this.id = 0,
-    required this.name,
-    DateTime? createdAt,
-    DateTime? updatedAt,
-    this.wordCount = 0,
-  })  : createdAt = createdAt ?? DateTime.now(),
-        updatedAt = updatedAt ?? createdAt ?? DateTime.now();
+  WordList({this.id = 0, required this.name, DateTime? createdAt, DateTime? updatedAt, this.wordCount = 0})
+    : createdAt = createdAt ?? DateTime.now(),
+      updatedAt = updatedAt ?? createdAt ?? DateTime.now();
 
   Map<String, dynamic> toMap() {
     return {
@@ -186,9 +179,7 @@ class WordList {
   }
 
   factory WordList.fromMap(Map<String, dynamic> map) {
-    DateTime? cDate = map['createdAt'] != null
-        ? DateTime.tryParse(map['createdAt'].toString())?.toLocal()
-        : null;
+    DateTime? cDate = map['createdAt'] != null ? DateTime.tryParse(map['createdAt'].toString())?.toLocal() : null;
     return WordList(
       id: map['id'] is int ? map['id'] : int.tryParse(map['id'].toString()) ?? 0,
       name: map['name']?.toString() ?? '',
@@ -207,6 +198,7 @@ class ReviewLog {
   int wordId;
   String? wordText;
   DateTime reviewDate;
+  DateTime? revisedAt;
   int rating; // 1=Again, 2=Hard, 3=Good, 4=Easy
   int state;
   double stability;
@@ -221,6 +213,7 @@ class ReviewLog {
     required this.wordId,
     this.wordText,
     DateTime? reviewDate,
+    this.revisedAt,
     required this.rating,
     this.state = 0,
     this.stability = 0.0,
@@ -239,6 +232,7 @@ class ReviewLog {
       if (id > 0) 'id': id,
       'wordId': wordId,
       'reviewDate': reviewDate.toIso8601String(),
+      'revisedAt': revisedAt?.toIso8601String(),
       'rating': rating,
       'state': state,
       'stability': stability,
@@ -275,6 +269,7 @@ class ReviewLog {
       id: map['id'] is int ? map['id'] : int.tryParse(map['id'].toString()) ?? 0,
       wordId: map['wordId'] is int ? map['wordId'] : int.tryParse(map['wordId']?.toString() ?? '') ?? 0,
       wordText: map['wordText']?.toString(),
+      revisedAt: DateTime.tryParse(map['revisedAt']?.toString() ?? '')?.toLocal(),
       reviewDate: map['reviewDate'] != null
           ? DateTime.tryParse(map['reviewDate'].toString())?.toLocal() ?? DateTime.now()
           : DateTime.now(),
@@ -287,8 +282,12 @@ class ReviewLog {
       difficulty: parsedAfterD > 0 ? parsedAfterD : parsedD,
       stabilityBefore: parseDouble(map['stabilityBefore']),
       difficultyBefore: parseDouble(map['difficultyBefore']),
-      elapsedDays: map['elapsedDays'] is int ? map['elapsedDays'] : int.tryParse(map['elapsedDays']?.toString() ?? '') ?? 0,
-      scheduledDays: map['scheduledDays'] is int ? map['scheduledDays'] : int.tryParse(map['scheduledDays']?.toString() ?? '') ?? 0,
+      elapsedDays: map['elapsedDays'] is int
+          ? map['elapsedDays']
+          : int.tryParse(map['elapsedDays']?.toString() ?? '') ?? 0,
+      scheduledDays: map['scheduledDays'] is int
+          ? map['scheduledDays']
+          : int.tryParse(map['scheduledDays']?.toString() ?? '') ?? 0,
     );
   }
 }

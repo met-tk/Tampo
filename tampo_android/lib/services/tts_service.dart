@@ -77,6 +77,18 @@ class TtsService {
     return buffer.toString();
   }
 
+  String _toHashKey(String text) {
+    final bytes = utf8.encode(text);
+    int h1 = 0x811c9dc5;
+    int h2 = 0x01000193;
+    for (final b in bytes) {
+      h1 ^= b;
+      h1 = (h1 * 0x01000193) & 0xFFFFFFFF;
+      h2 = ((h2 + b) * 0x85ebca6b) & 0xFFFFFFFF;
+    }
+    return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+  }
+
   List<TtsApiItem> _getDefaultApis() {
     return [
       TtsApiItem(
@@ -297,7 +309,16 @@ class TtsService {
         .replaceAll('{kana}', readingEncoded);
   }
 
-  bool _isValidAudio(List<int> bytes) {
+  bool _isValidAudio(List<int> bytes, {String? contentType}) {
+    if (contentType != null && contentType.trim().isNotEmpty) {
+      final ct = contentType.toLowerCase();
+      if (ct.contains('text/') ||
+          ct.contains('html') ||
+          ct.contains('json') ||
+          ct.contains('xml')) {
+        return false;
+      }
+    }
     if (bytes.length <= 512) return false;
     // 过滤 JapanesePod101 查无词条时返回的 52288 字节占位音频
     if (bytes.length == 52288) return false;
@@ -308,24 +329,56 @@ class TtsService {
         return false;
       }
     }
-    return true;
+    // 校验音频文件魔数 (MP3 ID3 / MPEG Frame / RIFF WAV / OGG / FLAC / ADIF / MP4 ftyp)
+    final bool isId3 = bytes.length >= 3 && bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33;
+    final bool isMp3Sync = bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0;
+    final bool isRiff = bytes.length >= 4 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46;
+    final bool isOgg = bytes.length >= 4 &&
+        bytes[0] == 0x4F &&
+        bytes[1] == 0x67 &&
+        bytes[2] == 0x67 &&
+        bytes[3] == 0x53;
+    final bool isFlac = bytes.length >= 4 &&
+        bytes[0] == 0x66 &&
+        bytes[1] == 0x4C &&
+        bytes[2] == 0x61 &&
+        bytes[3] == 0x43;
+    final bool isAdif = bytes.length >= 4 &&
+        bytes[0] == 0x41 &&
+        bytes[1] == 0x44 &&
+        bytes[2] == 0x49 &&
+        bytes[3] == 0x46;
+    final bool isFtyp = bytes.length >= 8 &&
+        bytes[4] == 0x66 &&
+        bytes[5] == 0x74 &&
+        bytes[6] == 0x79 &&
+        bytes[7] == 0x70;
+    return isId3 || isMp3Sync || isRiff || isOgg || isFlac || isAdif || isFtyp;
   }
 
   DateTime? _lastSpeakTime;
   String? _lastSpeakText;
+  int _activeSpeakId = 0;
 
   /// 单独试听指定 API（用于设置界面试听特定音源，即下即播并独立缓存）
   Future<bool> playApi(TtsApiItem api, String text, {String? reading}) async {
     final clean = text.trim();
     if (clean.isEmpty) return false;
+    final int speakId = ++_activeSpeakId;
 
     try {
       await _audioChannel.invokeMethod('stop');
     } catch (_) {}
+    if (speakId != _activeSpeakId) return false;
 
     final cacheDir = await _getCacheDir();
-    final hexKey = _toHexKey(clean);
-    final testFile = File('${cacheDir.path}/test_${api.id}_$hexKey.mp3');
+    if (speakId != _activeSpeakId) return false;
+    final hashKey = _toHashKey(clean);
+    final testFile = File('${cacheDir.path}/test_${api.id}_$hashKey.mp3');
 
     // 智能兜底：若针对双参数真人音源(如 JapanesePod101)未显式指定假名，自动使用标准词对
     String actualText = clean;
@@ -348,13 +401,29 @@ class TtsService {
           'Accept': 'audio/*,*/*;q=0.9',
         },
       ).timeout(const Duration(milliseconds: 3000));
+      if (speakId != _activeSpeakId) return false;
 
-      if (response.statusCode == 200 && _isValidAudio(response.bodyBytes)) {
+      if (response.statusCode == 200 &&
+          _isValidAudio(response.bodyBytes, contentType: response.headers['content-type'])) {
         await testFile.writeAsBytes(response.bodyBytes, flush: true);
+        if (speakId != _activeSpeakId) return false;
         final res = await _audioChannel.invokeMethod<bool>('playUrl', {'url': testFile.path});
-        return res == true;
+        if (speakId != _activeSpeakId) return false;
+        if (res != true) {
+          try {
+            if (testFile.existsSync()) testFile.deleteSync();
+          } catch (_) {}
+          return false;
+        }
+        return true;
       }
-    } catch (_) {}
+    } catch (_) {
+      if (speakId == _activeSpeakId) {
+        try {
+          if (testFile.existsSync()) testFile.deleteSync();
+        } catch (_) {}
+      }
+    }
     return false;
   }
 
@@ -376,21 +445,37 @@ class TtsService {
     }
     _lastSpeakTime = now;
     _lastSpeakText = clean;
+    final int speakId = ++_activeSpeakId;
 
     try {
       await _audioChannel.invokeMethod('stop');
     } catch (_) {}
+    if (speakId != _activeSpeakId) return false;
 
     await init();
+    if (speakId != _activeSpeakId) return false;
     final cacheDir = await _getCacheDir();
-    final hexKey = _toHexKey(clean);
+    if (speakId != _activeSpeakId) return false;
+
+    final cacheSeed = (reading != null && reading.trim().isNotEmpty && reading.trim() != clean)
+        ? '$clean|${reading.trim()}'
+        : clean;
+    final hashKey = _toHashKey(cacheSeed);
+    final cachedFile = File('${cacheDir.path}/word_$hashKey.mp3');
+    final legacyFile = File('${cacheDir.path}/word_${_toHexKey(clean)}.mp3');
+    final existingCache = (cachedFile.existsSync() && cachedFile.lengthSync() > 512)
+        ? cachedFile
+        : ((legacyFile.existsSync() && legacyFile.lengthSync() > 512) ? legacyFile : null);
 
     // 1. 本地音频缓存优先（0 毫秒极速播放，写入前已校验过音频有效性）
-    final cachedFile = File('${cacheDir.path}/word_$hexKey.mp3');
-    if (cachedFile.existsSync() && cachedFile.lengthSync() > 512) {
+    if (existingCache != null) {
       try {
-        final res = await _audioChannel.invokeMethod<bool>('playUrl', {'url': cachedFile.path});
+        final res = await _audioChannel.invokeMethod<bool>('playUrl', {'url': existingCache.path});
+        if (speakId != _activeSpeakId) return false;
         if (res == true) return true;
+      } catch (_) {}
+      try {
+        if (existingCache.existsSync()) existingCache.deleteSync();
       } catch (_) {}
     }
 
@@ -399,6 +484,7 @@ class TtsService {
 
     // 2. 按优先级遍历尝试各个音源
     for (final api in enabledApis) {
+      if (speakId != _activeSpeakId) return false;
       try {
         final url = _buildUrl(api.urlTemplate, clean, reading: reading);
         final reqUri = Uri.tryParse(url);
@@ -411,14 +497,21 @@ class TtsService {
             'Accept': 'audio/*,*/*;q=0.9',
           },
         ).timeout(const Duration(milliseconds: 2500));
+        if (speakId != _activeSpeakId) return false;
 
         // 校验返回：200 且属于有效音频（排除空响应、52288占位音或 HTML 404 报错文本）
-        if (response.statusCode == 200 && _isValidAudio(response.bodyBytes)) {
+        if (response.statusCode == 200 &&
+            _isValidAudio(response.bodyBytes, contentType: response.headers['content-type'])) {
           await cachedFile.writeAsBytes(response.bodyBytes, flush: true);
+          if (speakId != _activeSpeakId) return false;
           final res = await _audioChannel.invokeMethod<bool>('playUrl', {'url': cachedFile.path});
+          if (speakId != _activeSpeakId) return false;
           if (res == true) {
             return true;
           }
+          try {
+            if (cachedFile.existsSync()) cachedFile.deleteSync();
+          } catch (_) {}
         }
       } catch (_) {
         // 当前 API 异常或超时，顺延尝试下一个音源

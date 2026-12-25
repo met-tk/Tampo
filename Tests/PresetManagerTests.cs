@@ -1,3 +1,5 @@
+using System;
+using System.IO;
 using System.Linq;
 using NihongoVocab.Models;
 using NihongoVocab.Services;
@@ -5,12 +7,31 @@ using Xunit;
 
 namespace NihongoVocab.Tests
 {
-    public class PresetManagerTests
+    public class PresetManagerTests : IDisposable
     {
+        private readonly string _tempPresetsPath;
+
+        public PresetManagerTests()
+        {
+            _tempPresetsPath = Path.Combine(Path.GetTempPath(), $"tampo_presets_test_{Guid.NewGuid():N}.json");
+        }
+
+        public void Dispose()
+        {
+            foreach (var p in new[] { _tempPresetsPath, _tempPresetsPath + ".corrupt" })
+            {
+                try
+                {
+                    if (File.Exists(p)) File.Delete(p);
+                }
+                catch { }
+            }
+        }
+
         [Fact]
         public void Cleanse_LineSeparated_TrimsAndDeduplicates()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = PresetManager.BuiltInPresets[0]; // 纯文本/换行
 
             string input = @"
@@ -31,7 +52,7 @@ namespace NihongoVocab.Tests
         [Fact]
         public void Cleanse_EbookPreset_FiltersChapterBulletAndSymbols()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = PresetManager.BuiltInPresets[1]; // 电子书标记清洗
 
             string input = @"
@@ -52,7 +73,7 @@ namespace NihongoVocab.Tests
         [Fact]
         public void Cleanse_JapanesePreset_ExtractsKanaAndKanjiOnly()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = PresetManager.BuiltInPresets[2]; // 纯日文/汉字提取
 
             string input = "【第1章】今日は良い天気ですね！Hello World 123";
@@ -68,7 +89,7 @@ namespace NihongoVocab.Tests
         [Fact]
         public void Cleanse_InverseFilter_ExcludesMatchingLinesAndKeepsUnmatched()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "排除以#或数字开头的行",
@@ -98,7 +119,7 @@ namespace NihongoVocab.Tests
         [Fact]
         public void Cleanse_OverrideInverseFilter_WorksAsExpected()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "包含http的行",
@@ -121,7 +142,7 @@ http://sample.jp
         [Fact]
         public void Cleanse_InverseAndMatchWholeLine_RemovesEntireMatchingLine()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "排除注释或网址行",
@@ -146,7 +167,7 @@ https://example.com 含有链接应该整行删除
         [Fact]
         public void Cleanse_InverseAndNotMatchWholeLine_StripsMatchedPortionsAndKeepsRemainder()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "剔除括号和序号",
@@ -171,7 +192,7 @@ https://example.com 含有链接应该整行删除
         [Fact]
         public void Cleanse_NormalAndMatchWholeLine_OutputsEntireLineWhenMatched()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "命中日文平假名即输出整行",
@@ -195,7 +216,7 @@ Apple - 纯英文不包含平假名跳过
         [Fact]
         public void Cleanse_NormalAndNotMatchWholeLine_ExtractsMatchedPortions()
         {
-            var manager = new PresetManager();
+            var manager = new PresetManager(_tempPresetsPath);
             var preset = new CleansingPreset
             {
                 Name = "仅提取日文汉字",
@@ -214,6 +235,25 @@ Apple - 纯英文不包含平假名跳过
             Assert.Equal(2, result.Count);
             Assert.Equal("桜", result[0]);
             Assert.Equal("勉強", result[1]);
+        }
+
+        [Fact]
+        public void LoadPresets_CorruptJson_BacksUpCorruptFileAndKeepsBuiltIns()
+        {
+            File.WriteAllText(_tempPresetsPath, "{ invalid json :::");
+            string tempLog = Path.Combine(Path.GetTempPath(), $"tampo_preset_crash_{Guid.NewGuid():N}.log");
+            CrashLogger.CustomLogFilePathForTesting = tempLog;
+            try
+            {
+                var manager = new PresetManager(_tempPresetsPath);
+                Assert.Equal(PresetManager.BuiltInPresets.Count, manager.Presets.Count);
+                Assert.True(File.Exists(_tempPresetsPath + ".corrupt"));
+            }
+            finally
+            {
+                CrashLogger.CustomLogFilePathForTesting = null;
+                try { if (File.Exists(tempLog)) File.Delete(tempLog); } catch { }
+            }
         }
     }
 }

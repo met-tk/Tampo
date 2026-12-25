@@ -99,9 +99,9 @@ class MainActivity : FlutterActivity() {
                             }
                             setOnPreparedListener { mp ->
                                 if (mediaPlayer === mp) {
-                                    finishPendingResult(true)
                                     try {
                                         mp.start()
+                                        finishPendingResult(true)
                                     } catch (_: Exception) {
                                         safeCleanMediaPlayer()
                                     }

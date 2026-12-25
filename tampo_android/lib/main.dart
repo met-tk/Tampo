@@ -83,6 +83,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       DataEventService.instance.notify('app_resumed');
+      SyncService.instance.ensureSseConnected();
       SyncService.instance.checkAndPerformAutoSync();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       TtsService.instance.handleExitCleanup();

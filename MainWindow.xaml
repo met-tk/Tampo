@@ -117,6 +117,18 @@
                 </NavigationViewItem>
             </NavigationView.MenuItems>
 
+            <NavigationView.PaneFooter>
+                <NavigationViewItem x:Name="YomitanLookupButton" SelectsOnInvoked="False" Tapped="YomitanLookupButton_Tapped"
+                                    AutomationProperties.Name="Yomitan 查词" ToolTipService.ToolTip="Yomitan 查词">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8B7;"/>
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.Content>
+                        <TextBlock x:Name="YomitanLookupButtonText" Text="Yomitan 查词"/>
+                    </NavigationViewItem.Content>
+                </NavigationViewItem>
+            </NavigationView.PaneFooter>
+
             <!-- 页面内容承载容器 -->
             <Frame x:Name="ContentFrame"/>
         </NavigationView>

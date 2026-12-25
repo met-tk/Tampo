@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import '../models/word_models.dart';
 import '../services/db_service.dart';
@@ -9,6 +8,7 @@ import '../services/fsrs_engine.dart';
 import '../services/tts_service.dart';
 import '../services/sync_service.dart';
 import '../widgets/word_progress_bg.dart';
+import '../widgets/tts_auto_toggle_action.dart';
 
 class TodayPage extends StatefulWidget {
   const TodayPage({super.key});
@@ -20,6 +20,7 @@ class TodayPage extends StatefulWidget {
 class _TodayPageState extends State<TodayPage> {
   final DatabaseService _db = DatabaseService.instance;
   StreamSubscription? _eventSub;
+  int _loadToken = 0;
 
   List<Map<String, dynamic>> _todayLogs = [];
   bool _isLoading = true;
@@ -46,7 +47,7 @@ class _TodayPageState extends State<TodayPage> {
     super.initState();
     _loadTodayData();
     _eventSub = DataEventService.instance.onDataChanged.listen((_) {
-      if (mounted) _loadTodayData();
+      if (mounted) _loadTodayData(silent: true);
     });
   }
 
@@ -56,14 +57,23 @@ class _TodayPageState extends State<TodayPage> {
     super.dispose();
   }
 
-  Future<void> _loadTodayData() async {
-    setState(() => _isLoading = true);
-    final logs = await _db.getTodayReviewItems();
-    if (!mounted) return;
-    setState(() {
-      _todayLogs = logs;
-      _isLoading = false;
-    });
+  Future<void> _loadTodayData({bool silent = false}) async {
+    final int token = ++_loadToken;
+    if (!silent && mounted) {
+      setState(() => _isLoading = true);
+    }
+    try {
+      final logs = await _db.getTodayReviewItems();
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _todayLogs = logs;
+        _isLoading = false;
+      });
+    } finally {
+      if (mounted && token == _loadToken && _isLoading) {
+        setState(() => _isLoading = false);
+      }
+    }
   }
 
   Future<void> _handleTodayAction(Map<String, dynamic> item, String action) async {
@@ -179,32 +189,7 @@ class _TodayPageState extends State<TodayPage> {
         title: const Text('今日'),
         actions: [
           // 自动发音切换按钮
-          ValueListenableBuilder<bool>(
-            valueListenable: TtsService.instance.autoEnabledNotifier,
-            builder: (context, isAuto, _) {
-              return IconButton(
-                icon: Icon(
-                  isAuto ? Icons.volume_up : Icons.volume_off_outlined,
-                  size: 20,
-                ),
-                tooltip: isAuto ? '自动发音：已开启' : '自动发音：已关闭',
-                onPressed: () {
-                  TtsService.instance.toggleAutoEnabled();
-                  HapticFeedback.lightImpact();
-                  ScaffoldMessenger.of(context).clearSnackBars();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        TtsService.instance.isAutoEnabled ? '已开启点击自动发音' : '已关闭点击自动发音',
-                      ),
-                      duration: const Duration(seconds: 1),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                },
-              );
-            },
-          ),
+          const TtsAutoToggleAction(),
         ],
       ),
       body: _isLoading
@@ -298,18 +283,7 @@ class _TodayPageState extends State<TodayPage> {
                                   TtsService.instance.speak(wordText);
                                 }
                               },
-                              onLongPress: () {
-                                Clipboard.setData(ClipboardData(text: wordText));
-                                HapticFeedback.mediumImpact();
-                                ScaffoldMessenger.of(context).clearSnackBars();
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('已复制「$wordText」到剪贴板'),
-                                    duration: const Duration(seconds: 1),
-                                    behavior: SnackBarBehavior.floating,
-                                  ),
-                                );
-                              },
+                              onLongPress: () => copyWordWithSnackBar(context, wordText),
                               child: Container(
                                 decoration: BoxDecoration(
                                   color: theme.cardTheme.color,

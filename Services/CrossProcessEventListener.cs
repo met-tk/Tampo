@@ -17,6 +17,7 @@ namespace NihongoVocab.Services
 
         private Thread? _listenerThread;
         private EventWaitHandle? _waitHandle;
+        private Task? _activeCheckTask;
         private long _lastKnownDataVersion = -1;
         private long _lastKnownExternalVersion = -1;
         private int _isChecking = 0;
@@ -127,7 +128,17 @@ namespace NihongoVocab.Services
         /// </summary>
         private async Task CheckDataVersionAndDispatchAsync(bool isPushEvent)
         {
-            if (_disposed != 0 || _cts.IsCancellationRequested)
+            CancellationToken token;
+            try
+            {
+                token = _cts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            if (_disposed != 0 || token.IsCancellationRequested)
             {
                 return;
             }
@@ -141,11 +152,18 @@ namespace NihongoVocab.Services
                 return;
             }
 
+            Task currentTask = RunCheckLoopAsync(isPushEvent, token);
+            Volatile.Write(ref _activeCheckTask, currentTask);
+            await currentTask;
+        }
+
+        private async Task RunCheckLoopAsync(bool isPushEvent, CancellationToken token)
+        {
             try
             {
                 bool delayNeeded = isPushEvent;
 
-                while (!_cts.IsCancellationRequested && _disposed == 0)
+                while (!token.IsCancellationRequested && _disposed == 0)
                 {
                     // 重置待处理标记，准备执行本批次检查
                     Interlocked.Exchange(ref _hasPendingCheck, 0);
@@ -153,7 +171,7 @@ namespace NihongoVocab.Services
                     // 事件推送模式下引入 50ms 极短微批防抖，使连续数条打卡合并为一次 UI 刷新
                     if (delayNeeded)
                     {
-                        await Task.Delay(50, _cts.Token);
+                        await Task.Delay(50, token);
                     }
 
                     long externalVersionBefore = await _dbService.GetDataVersionAsync();
@@ -211,7 +229,7 @@ namespace NihongoVocab.Services
                 Interlocked.Exchange(ref _isChecking, 0);
 
                 // 边缘竞态检测：如果在跳出循环到重置 _isChecking 瞬间到达了新信号，重新拉起一次安全检查
-                if (Interlocked.Exchange(ref _hasPendingCheck, 0) == 1 && _disposed == 0 && !_cts.IsCancellationRequested)
+                if (Interlocked.Exchange(ref _hasPendingCheck, 0) == 1 && _disposed == 0 && !token.IsCancellationRequested)
                 {
                     _ = CheckDataVersionAndDispatchAsync(isPushEvent: false);
                 }
@@ -229,12 +247,22 @@ namespace NihongoVocab.Services
             }
             catch { }
 
-            // 2. 宽限等待监听线程安全自然退出（至多 500ms），避免句柄在读取时被物理销毁
+            // 2. 宽限等待监听线程与在途检查任务安全退出，避免访问已释放的 CancellationTokenSource
             try
             {
                 if (_listenerThread != null && _listenerThread != Thread.CurrentThread && _listenerThread.IsAlive)
                 {
                     _listenerThread.Join(500);
+                }
+            }
+            catch { }
+
+            try
+            {
+                var activeTask = Volatile.Read(ref _activeCheckTask);
+                if (activeTask != null && !activeTask.IsCompleted)
+                {
+                    activeTask.Wait(200);
                 }
             }
             catch { }

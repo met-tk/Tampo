@@ -1,103 +1,106 @@
 # Tampo Android (日语词汇宝库移动端) - 上下文与架构交接文档
 
 > **项目名称**：Tampo Android (日语词汇宝库移动端)  
-> **基线源头**：移植自 Windows 电脑端原版 Tampo (WinUI 3 / .NET 8 / C#)  
-> **当前版本**：v1.5.2 (纯净版本，无构建号)
+> **基线源头**：移植自 Windows 桌面端 Tampo (`v1.5.4`)
+>
+> **当前展示版本**：v1.5.4 (界面展示纯净版本号，严禁暴露构建号；`pubspec.yaml` 为 `1.5.4+39`)
 > **制作人署名**：AI-driven by Taketo  
-> **设计哲学**：黑白极简主义（Black & White Minimalism），零多余 Emoji，极速响应，离线优先。
+> **设计哲学**：黑白极简主义（Black & White Minimalism），零任何 Emoji，极速响应，离线优先。
 
 ---
 
 ## 1. 项目定位与背景
 
-本项目是将原 Windows 桌面端高效日语词汇记忆软件 **Tampo** 完整移植为可在 Android 设备（手机/平板/墨水屏）上原生运行的移动应用。
-移动端与电脑端拥有**完全等价的核心数据模型与双向同步协议**，支持在家庭或办公局域网内通过 UDP 广播自发现，并基于 TCP 实现一键无感增量双向同步。
+本项目是将 Windows 桌面端日语词汇记忆软件 **Tampo** 移植至 Android（手机/平板/墨水屏）的 Flutter 客户端。
+移动端与 Windows 端拥有完全互通的 SQLite 模型、FSRS 算法参数及局域网同步协议，可通过 UDP 广播自动发现同网段桌面端或后台守护服务，并基于 HTTP REST + SSE 实现双向增量同步与实时状态推送。
 
 ---
 
 ## 2. 技术栈与目录分层结构
 
-- **核心框架**：Flutter 3.13+ / Dart 3.x
-- **本地存储**：`sqflite` (SQLite) + `path`
-- **网络与音频**：`http` + Android 原生 MethodChannel (`android.media.MediaPlayer` & `TextToSpeech`)
+- **核心框架**：Flutter / Dart SDK (`>=3.0.0`)
+- **本地存储**：`sqflite` + `path` + `shared_preferences`
+- **网络与音频**：`http` + Android 原生 MethodChannel (`MainActivity.kt`，`android.media.MediaPlayer` & `TextToSpeech`)
 - **状态与事件**：单例服务模式 + `StreamController.broadcast` 全局事件总线 (`DataEventService`)
 
 ### 目录分层架构
 ```text
 tampo_android/
-├── android/                   # 原生 Android 工程配置与 MainActivity
-├── apks/                      # 历史版本安装包归档 (v1.0.0 ~ v1.2.0)
+├── android/                        # 原生 Android 工程配置与 MainActivity.kt (MethodChannel 音频与 TTS)
+├── apks/                           # 历史版本安装包归档
 ├── lib/
-│   ├── main.dart              # 应用入口、主题监听、生命周期与 IndexedStack 四主页管理
+│   ├── main.dart                   # 应用入口、主题监听、前后台恢复重连 SSE、四主页导航
 │   ├── models/
-│   │   └── word_models.dart   # 数据实体 (Word, WordList, ReviewLog, SyncTombstone 等)
+│   │   └── word_models.dart        # 数据实体 (Word, WordList, ReviewLog, SyncTombstone)
 │   ├── services/
-│   │   ├── db_service.dart    # SQLite 核心服务 (单例，CRUD、FSRS 算法、同步与事务清空)
-│   │   ├── event_service.dart # DataEventService 全局数据事件总线 (Stream 广播)
-│   │   ├── theme_service.dart # 明暗主题与跟随系统状态管理
-│   │   └── tts_service.dart   # 优先链式 TTS 发音引擎、网络缓存与自动清理
+│   │   ├── db_service.dart         # SQLite 核心服务 (单例，CRUD、事务化 FSRS 打卡/改分/撤销、500 分块批处理、墓碑)
+│   │   ├── event_service.dart      # DataEventService 全局数据事件总线 (Stream 广播)
+│   │   ├── fsrs_engine.dart        # FSRS 记忆调度算法 (与 Windows C# 公式及逻辑日对齐)
+│   │   ├── preset_service.dart     # 文本导入清洗预设管理
+│   │   ├── sync_service.dart       # 局域网同步服务 (UDP 52081 发现、HTTP/SSE 52080 通信、正交合并与 FSRS 重放)
+│   │   ├── theme_service.dart      # 明暗主题与跟随系统状态管理
+│   │   └── tts_service.dart        # 优先链式 TTS 发音引擎、音频响应校验与哈希缓存管理
 │   ├── theme/
-│   │   └── app_theme.dart     # 黑白极简调色板与全局 Material 3 控件样式
+│   │   └── app_theme.dart          # 黑白极简调色板与 Material 3 控件样式
 │   ├── views/
-│   │   ├── words_page.dart    # 词库页：分类统计数量显示、多选批量标记[掌握/重学/删除]
-│   │   ├── study_page.dart    # 学习页：FSRS 智能卡片复习、增量队列实时同步、即时打卡
-│   │   ├── today_page.dart    # 今日打卡页：打卡明细流、记忆留存率、纠偏与撤销
-│   │   ├── import_sync_page.dart # 批量导入清洗、UDP 设备广播自发现、TCP 增量同步
-│   │   └── settings_dialog.dialog # 设置项：TTS 配置与试听、音频缓存管理、词库清空危险区、版本署名
+│   │   ├── words_page.dart         # 词库页：分类筛选、长按多选批量标记[掌握/重学/删除]、单词详情与发音
+│   │   ├── study_page.dart         # 学习页：FSRS 智能卡片复习、静默增量队列刷新、即时打卡
+│   │   ├── today_page.dart         # 今日打卡页：打卡明细流、记忆留存率、改分与撤销
+│   │   ├── import_sync_page.dart   # 批量导入清洗、设备配对管理、局域网实时同步与日志
+│   │   └── settings_dialog.dart    # 设置弹窗：TTS 配置与模板提示、音频缓存统计与清理、数据库清理危险区、纯净版本展示
 │   └── widgets/
-│       └── word_progress_bg.dart # 单词背景半透进度条与极简 UI 组件
-├── tools/                     # Python 辅助脚本 (TTS 测试等)
-├── pubspec.yaml               # 依赖配置与版本号定义
-└── CONTEXT_HANDOVER.md        # 本上下文交接文档
+│       ├── tts_auto_toggle_action.dart # 共享自动朗读开关与复制提示组件
+│       └── word_progress_bg.dart   # 单词学习进度背景条与极简组件
+├── test/
+│   ├── sync_service_test.dart      # URL 规整、Epoch 权威同步门控、时钟偏斜 since 计算等测试
+│   └── widget_test.dart            # FSRS 算法对齐、自然日边界、ReviewLog 跨端兼容性测试
+├── pubspec.yaml                    # 依赖与版本定义 (1.5.4+39)
+└── CONTEXT_HANDOVER.md             # 本上下文交接文档
 ```
 
 ---
 
 ## 3. 核心机制与关键技术实现
 
-### 3.1 本地 SQLite 数据模型与墓碑机制 (`db_service.dart`)
-数据库包含四个核心表，严格与电脑端保持字段互通：
-- `words`：生词主表 (`text`, `reading`, `meaning`, `state`, `due_date`, `stability`, `difficulty`, `reps`, `lapses`, `isInList`, `wordListId`, `wordListName` 等)；
-- `word_lists`：词单表 (`id`, `name`, `createdAt`, `updatedAt`)；
-- `review_logs`：打卡历史表 (`id`, `wordId`, `rating`, `reviewDate`, `elapsedDays`, `lastState`, `newState`)；
-- `sync_tombstones`：同步墓碑表 (`wordText`, `deletedAt`)，用于跟踪本地物理删除的单词，防止同步时再次被对端重新恢复，遵循时间戳合并胜出（Last-Write-Wins）。
+### 3.1 本地 SQLite 数据模型与事务保证 (`db_service.dart`)
+数据库包含四张核心表并与桌面端保持互通：
+- `words`：生词主表（`text`, `reading`, `meaning`, `state`, `nextReviewDate`, `stability`, `difficulty`, `reps`, `lapses`, `isInList`, `wordListId`, `wordListName`, `stateUpdatedAt`, `metaUpdatedAt` 等）；
+- `word_lists`：词单表（`id`, `name`, `createdAt`, `updatedAt`，创建时采用 `LOWER(TRIM(name))` 去重并存储 T 隔标准 ISO8601）；
+- `review_logs`：打卡记录表（记录 `state` 为打卡前状态、`stabilityBefore`/`After` 等）；
+- `sync_tombstones`：实体墓碑表（`entityType`, `entityKey`, `deletedAt`，统一通过 `_upsertTombstone` 维护）。
+- 全部批量删除、词单关联、批量标记状态与重学操作均按 500 条上限分块执行；`reviewWordFSRS`、`changeTodayReviewRating` 与 `revertTodayReview` 均运行在单个数据库事务内。
 
-### 3.2 FSRS 现代记忆调度算法
-- 基于复习评分（1: 遗忘, 3: 记得, 4: 掌握）实时计算卡片难易度与稳定性；
-- 学习页面的卡片留存率动态公式：`R = (1 + elapsed / (9 * stability))^(-1)`。
+### 3.2 FSRS 记忆调度算法 (`fsrs_engine.dart`)
+- 与 Windows 端 `FsrsEngine.cs` 保持公式、逻辑日切换边界 (`DayRolloverHour`) 及脏数据防御完全一致；
+- `Mastered` 状态与 `nextReviewDate` 脱钩，重学或手动标记重置为 `New` 时确保 `stateUpdatedAt` 单调前进。
 
-### 3.3 优先链式 TTS 发音引擎 (`tts_service.dart`)
-- **多引擎容灾回退**：内置支持多个 TTS API（包括 JapanesePod101 高清真人发音、原生 TTS 以及自定义模板）；
-- 请求发音时按优先级依次尝试，超时或返回 404 时自动秒级回退至下一备用源；
-- **智能本地缓存**：发音音频自动下载至应用缓存目录（md5 命名），提供手动一键清理以及「退出程序自动清空音频缓存」开关。
+### 3.3 优先链式 TTS 发音引擎与缓存校验 (`tts_service.dart`)
+- 通过 `_activeSpeakId` 序列号防护异步播放竞态；
+- HTTP 拉取音频前校验 `Content-Type`（拒绝网页错误页 `text/html`/`application/json`）及音频文件头魔数（`ID3`、MPEG sync、`RIFF`、`OggS`、`fLaC`、`ADIF`、`ftyp`）；
+- 采用确定性哈希缓存键 (`_toHashKey`) 避免长单词文件名超限，同时兼容读取历史十六进制缓存文件；播放失败时清理坏缓存并回退下一引擎。
 
-### 3.4 局域网无感双向同步 (`import_sync_page.dart`)
-- **UDP 广播协议**：端口 41527 发送设备广播，自动探测并握手局域网内开启的 Windows 电脑端或其它 Android 设备；
-- **TCP 增量同步**：动态端口传输序列化 JSON 增量报文，双向同步后各自落库，并触发全局事件通知。
-
-### 3.5 全局数据流与实时增量同步 (`DataEventService`)
-- 任何模块进行**新词导入、打卡提交、批量标记、词库清空或网络同步**后，均通过 `DataEventService.instance.notify(...)` 广播全局事件；
-- 各功能模块即时响应，学习队列采用智能增量合并，正在复习中的卡片不会被打断，新词与新打卡无感即时刷新。
+### 3.4 局域网同步与实时事件流 (`sync_service.dart` & `DataEventService`)
+- **UDP 广播发现 (`52081`) + HTTP REST & SSE (`52080`)**：`discoverHost` 负责清理旧调度定时器并重设连接；应用恢复前台 (`AppLifecycleState.resumed`) 时自动尝试恢复 SSE 长连接；当出现 `401`/`403` 时清除失效配对凭据。
+- **增量同步与首次配对保护**：本地持久化 `last_sync_time`，配合服务器时间偏斜通过 `computeClockAdjustedSinceMs` 计算安全游标 `?since=`；首次配对（本地 `storedEpoch` 为空）时通过 `shouldTriggerAuthoritativeSync` 保留双方合并语义，仅当已有旧 `sync_epoch` 发生跃迁（桌面端还原/清库）时才触发权威下行覆盖。
+- **正交合并与重放**：单词与词单合并以及批量 FSRS 复习日志重放均在事务中完成，且变更通过 `DataEventService` 通知学习页与今日页无感静默刷新。
 
 ---
 
 ## 4. 规范与准则 (必须遵守)
 
 1. **版本号纯净原则**：
-   - 界面上对用户仅展示纯净版本号（如 `Tampo Android v1.1.1`），**严禁在界面中暴露构建号 Build / +15**；
-   - 内部构建号仅在 `pubspec.yaml` 中作为 `versionCode` 递增（如 `1.1.1+15`），用于 Android 系统识别覆盖升级。
-2. **UI 风格规范**：
-   - 保持严格的**黑白极简主义（Black & White Minimalism）**；
-   - 严禁擅自引入彩色 Emoji 或突兀的鲜艳渐变；
-   - 控件尺寸保持紧凑精致，适配不同尺寸的移动屏。
+   - 界面展示一律仅显示纯净版本号（例如 `Tampo Android v1.5.4`），禁止展示 `+39` 等内部构建号；
+   - `pubspec.yaml` 中保留 `1.5.4+39` 供 Android 安装系统识别升级。
+2. **UI 风格与零 Emoji 约束**：
+   - 保持黑白极简风格，严格禁止在界面文案、组件、代码注释与文档中引入任何 Emoji 字符。
 3. **数据安全防护**：
-   - 清空本地数据库属不可逆危险操作，必须保持二次警示确认弹窗与原子事务操作。
+   - 单词重学、词库清空及权威同步覆盖操作需保留明确确认或安全事务边界。
 
 ---
 
-## 5. 打包构建指引
+## 5. 验证与构建指引
 
-在 `x:\AI project\tampo_android` 目录下执行：
-- 静态分析：`dart analyze lib` (必须保证 0 警告 0 错误)
-- 生成 APK：`flutter build apk --debug`
-- 产物位置：`build/app/outputs/flutter-apk/app-debug.apk`，打包后请复制覆盖至根目录 `Tampo_v1.2.3.apk` 及 `apks/` 目录归档。
+在 `tampo_android` 目录下执行：
+- 静态分析：`flutter analyze`（必须 0 问题通过）
+- 单元测试：`flutter test`（当前基准 18 项测试全部通过）
+- 调试包构建：`flutter build apk --debug`

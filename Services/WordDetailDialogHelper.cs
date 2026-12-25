@@ -100,6 +100,7 @@ namespace NihongoVocab.Services
                     if (e.GetCurrentPoint(s as UIElement).Properties.IsMiddleButtonPressed)
                     {
                         e.Handled = true;
+                        if (MiddleClickLookupService.TryOpen(word.Text)) return;
                         ClipboardHelper.CopyText(word.Text);
                     }
                 };

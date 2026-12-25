@@ -705,6 +705,229 @@ namespace NihongoVocab.Tests
             Assert.True(v2 > v1, $"Conn1 的 data_version 应从 {v1} 递增，实际为: {v2}");
         }
 
+        [Fact]
+        public async Task RestoreFromBackupFileAsync_PreservesPairedDevicesAndNonSyncPreferences()
+        {
+            string snapshotPath = CreateTempDbPath();
+            var snapDb = new DatabaseService(snapshotPath);
+            await snapDb.InitializeAsync();
+            await snapDb.AddWordAsync(new Word { Text = "快照基准词", CreatedAt = DateTime.Now });
+            string snapEpoch = await snapDb.GetSyncEpochAsync();
+            await snapDb.CloseAsync();
+
+            string livePath = CreateTempDbPath();
+            var liveDb = new DatabaseService(livePath);
+            await liveDb.InitializeAsync();
+            await liveDb.AddWordAsync(new Word { Text = "将被回滚的新词", CreatedAt = DateTime.Now });
+            bool deviceSaved = await liveDb.SavePairedDeviceAsync(new PairedDevice
+            {
+                Id = "dev-1",
+                DeviceName = "Pixel",
+                AuthToken = "tok-restore-1"
+            });
+            Assert.True(deviceSaved);
+            await liveDb.SetPreferenceAsync("CustomLocalPref", "KeepMe");
+            string liveEpoch = await liveDb.RotateSyncEpochAsync();
+            Assert.NotEqual(snapEpoch, liveEpoch);
+
+            bool ok = await liveDb.RestoreFromBackupFileAsync(snapshotPath);
+            Assert.True(ok);
+
+            var words = await liveDb.GetAllWordsAsync();
+            Assert.Contains(words, w => w.Text == "快照基准词");
+            Assert.DoesNotContain(words, w => w.Text == "将被回滚的新词");
+
+            var devices = await liveDb.GetPairedDevicesAsync();
+            Assert.Contains(devices, d => d.AuthToken == "tok-restore-1");
+            Assert.Equal("KeepMe", await liveDb.GetPreferenceAsync("CustomLocalPref"));
+            Assert.Equal(snapEpoch, await liveDb.GetSyncEpochAsync());
+
+            string restoredEpoch = await liveDb.ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync(null);
+            Assert.StartsWith("epoch_", restoredEpoch);
+            Assert.NotEqual(snapEpoch, restoredEpoch);
+            Assert.NotEqual(liveEpoch, restoredEpoch);
+            Assert.Equal(restoredEpoch, await liveDb.GetSyncEpochAsync());
+        }
+
+        [Fact]
+        public async Task ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync_WritesWordListsUpdatedAtAsValidTicks()
+        {
+            string dbPath = CreateTempDbPath();
+            var db = new DatabaseService(dbPath);
+            await db.InitializeAsync();
+
+            var created = await db.CreateWordListAsync("N1核心词单");
+            Assert.True(created.Id > 0);
+
+            await db.ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync(DateTime.Now.AddMinutes(-10));
+
+            var lists = await db.GetAllWordListsAsync();
+            var target = Assert.Single(lists, l => l.Name == "N1核心词单");
+            Assert.True(target.UpdatedAt.Year >= 2020, $"UpdatedAt 解析异常: {target.UpdatedAt:O}");
+        }
+
+        [Fact]
+        public async Task SyncMergeEngine_ExplicitResetToNewAndMasteredProtection_PreservesConsistency()
+        {
+            string dbPath = CreateTempDbPath();
+            var db = new DatabaseService(dbPath);
+            await db.InitializeAsync();
+
+            DateTime baseTime = DateTime.Now.AddDays(-5);
+            await db.AddWordAsync(new Word
+            {
+                Text = "リセット検証",
+                State = (int)WordLearningState.Review,
+                Reps = 4,
+                Stability = 12.5,
+                Difficulty = 5.0,
+                CreatedAt = baseTime,
+                LastReviewDate = baseTime.AddDays(1),
+                NextReviewDate = baseTime.AddDays(10),
+                StateUpdatedAt = baseTime.AddDays(1),
+                MetaUpdatedAt = baseTime
+            });
+            await db.AddWordAsync(new Word
+            {
+                Text = "マスター検証",
+                State = (int)WordLearningState.Learning,
+                Reps = 1,
+                Stability = 2.0,
+                Difficulty = 5.0,
+                CreatedAt = baseTime,
+                LastReviewDate = baseTime.AddHours(2),
+                NextReviewDate = baseTime.AddDays(2),
+                StateUpdatedAt = baseTime.AddHours(2),
+                MetaUpdatedAt = baseTime
+            });
+
+            var incoming = new SyncPayload
+            {
+                Words = new List<Word>
+                {
+                    new Word
+                    {
+                        Text = "リセット検証",
+                        State = (int)WordLearningState.New,
+                        Reps = 0,
+                        Stability = 0,
+                        Difficulty = 0,
+                        CreatedAt = baseTime,
+                        StateUpdatedAt = baseTime.AddDays(2),
+                        MetaUpdatedAt = baseTime
+                    },
+                    new Word
+                    {
+                        Text = "マスター検証",
+                        State = (int)WordLearningState.Mastered,
+                        Reps = 1,
+                        Stability = 2.0,
+                        Difficulty = 5.0,
+                        CreatedAt = baseTime,
+                        NextReviewDate = baseTime.AddDays(99),
+                        StateUpdatedAt = baseTime.AddDays(2),
+                        MetaUpdatedAt = baseTime
+                    }
+                }
+            };
+
+            var result = await SyncMergeEngine.MergeSyncPayloadAsync(db, incoming);
+            Assert.True(result.Success);
+
+            var words = await db.GetAllWordsAsync();
+            var resetWord = Assert.Single(words, w => w.Text == "リセット検証");
+            Assert.Equal((int)WordLearningState.New, resetWord.State);
+            Assert.Equal(0, resetWord.Reps);
+            Assert.Equal(0.0, resetWord.Stability);
+            Assert.Null(resetWord.NextReviewDate);
+
+            var masteredWord = Assert.Single(words, w => w.Text == "マスター検証");
+            Assert.Equal((int)WordLearningState.Mastered, masteredWord.State);
+            Assert.Null(masteredWord.NextReviewDate);
+            Assert.Equal(2.0, masteredWord.Stability, 3);
+        }
+
+        [Fact]
+        public async Task SyncMergeEngine_StaleMasteredWithCreatedAtEqualsStateUpdatedAt_DoesNotOverrideNewerReview()
+        {
+            string dbPath = CreateTempDbPath();
+            var db = new DatabaseService(dbPath);
+            await db.InitializeAsync();
+
+            DateTime created = DateTime.Now.AddDays(-7);
+            DateTime newerReview = DateTime.Now.AddMinutes(-10);
+            await db.AddWordAsync(new Word
+            {
+                Text = "新旧マスター競合",
+                State = (int)WordLearningState.Review,
+                Reps = 3,
+                Stability = 7.5,
+                Difficulty = 4.5,
+                CreatedAt = created,
+                LastReviewDate = newerReview,
+                NextReviewDate = newerReview.AddDays(7),
+                StateUpdatedAt = newerReview,
+                MetaUpdatedAt = created
+            });
+
+            var staleIncoming = new SyncPayload
+            {
+                Words = new List<Word>
+                {
+                    new Word
+                    {
+                        Text = "新旧マスター競合",
+                        State = (int)WordLearningState.Mastered,
+                        Reps = 0,
+                        Stability = 0,
+                        Difficulty = 0,
+                        CreatedAt = created,
+                        StateUpdatedAt = created,
+                        MetaUpdatedAt = created
+                    }
+                }
+            };
+
+            var result = await SyncMergeEngine.MergeSyncPayloadAsync(db, staleIncoming);
+            Assert.True(result.Success);
+
+            var word = Assert.Single(await db.GetAllWordsAsync(), w => w.Text == "新旧マスター競合");
+            Assert.Equal((int)WordLearningState.Review, word.State);
+            Assert.Equal(3, word.Reps);
+            Assert.NotNull(word.NextReviewDate);
+        }
+
+        [Fact]
+        public async Task SyncMergeEngine_BuildSyncPayloadSince_UsesSqlPushdown()
+        {
+            string dbPath = CreateTempDbPath();
+            var db = new DatabaseService(dbPath);
+            await db.InitializeAsync();
+
+            DateTime oldTime = DateTime.Now.AddDays(-5);
+            DateTime newTime = DateTime.Now;
+            await db.AddWordAsync(new Word
+            {
+                Text = "古い単語",
+                CreatedAt = oldTime,
+                StateUpdatedAt = oldTime,
+                MetaUpdatedAt = oldTime
+            });
+            await db.AddWordAsync(new Word
+            {
+                Text = "新しい単語",
+                CreatedAt = newTime,
+                StateUpdatedAt = newTime,
+                MetaUpdatedAt = newTime
+            });
+
+            long cutoffMs = DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeMilliseconds();
+            var delta = await SyncMergeEngine.BuildSyncPayloadAsync(db, since: cutoffMs);
+
+            Assert.Contains(delta.Words, w => w.Text == "新しい単語");
+            Assert.DoesNotContain(delta.Words, w => w.Text == "古い単語");
+        }
+
         #endregion
     }
 }

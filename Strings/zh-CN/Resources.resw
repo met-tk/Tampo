@@ -849,6 +849,21 @@
   <data name="MsgStudyFinishedTip" xml:space="preserve">
     <value>目前没有需要学习或复习的单词。</value>
   </data>
+  <data name="StudyEmpty" xml:space="preserve">
+    <value>词库为空</value>
+  </data>
+  <data name="StudyNoneDue" xml:space="preserve">
+    <value>当前范围暂无到期词</value>
+  </data>
+  <data name="StudyWriteError" xml:space="preserve">
+    <value>未能保存，请重新评分</value>
+  </data>
+  <data name="StudyReadError" xml:space="preserve">
+    <value>读取失败</value>
+  </data>
+  <data name="StudyRetry" xml:space="preserve">
+    <value>重新加载</value>
+  </data>
   <data name="MsgStudyFinishedTitle" xml:space="preserve">
     <value>今日复习已全部完成！</value>
   </data>
@@ -1441,7 +1456,7 @@
     <value>提取成功：「{0}」 (捕获组: {1})</value>
   </data>
   <data name="VersionLabel" xml:space="preserve">
-    <value>v1.5.3</value>
+    <value>v1.6.3</value>
   </data>
   <data name="DayRolloverLabel" xml:space="preserve">
     <value>每日结算时刻</value>
@@ -1954,6 +1969,9 @@
   </data>
   <data name="TipWordClickDetailAndMiddleCopy" xml:space="preserve">
     <value>提示：单击查看详情，中键快速复制</value>
+  </data>
+  <data name="YomitanLookupTitle" xml:space="preserve">
+    <value>Yomitan 查词</value>
   </data>
 </root>
 

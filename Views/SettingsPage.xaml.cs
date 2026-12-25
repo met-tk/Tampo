@@ -1,9 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
-using Windows.ApplicationModel.DataTransfer;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
@@ -17,6 +18,8 @@ namespace NihongoVocab.Views
         public SettingsViewModel ViewModel { get; }
         private readonly DispatcherTimer _deviceRefreshTimer = new() { Interval = TimeSpan.FromSeconds(5) };
         private int _isLoadingPairedDevices;
+        private bool _isUpdatingSyncUI;
+        private bool _isUpdatingYomitanUI;
 
         public SettingsPage()
         {
@@ -34,6 +37,7 @@ namespace NihongoVocab.Views
                 LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
                 LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
                 UpdateLocalizedStrings();
+                UpdateYomitanUI();
 
                 DatabaseService.DataChanged -= OnDatabaseDataChanged;
                 DatabaseService.DataChanged += OnDatabaseDataChanged;
@@ -93,6 +97,9 @@ namespace NihongoVocab.Views
             }
 
             if (SectionLogsTextBlock != null) SectionLogsTextBlock.Text = loc.GetString("SectionLogs", "运行日志");
+            if (SectionYomitanTextBlock != null) SectionYomitanTextBlock.Text = loc.GetString("YomitanSettingsSection", "独立查词");
+            if (YomitanMiddleClickLabelTextBlock != null) YomitanMiddleClickLabelTextBlock.Text = loc.GetString("YomitanMiddleClickLabel", "中键点击单词后自动查词");
+            if (YomitanMiddleClickDescTextBlock != null) YomitanMiddleClickDescTextBlock.Text = loc.GetString("YomitanMiddleClickDesc", "在单词列表、学习记录和详情中的可点击单词上按鼠标中键，打开软件内置查词窗口。关闭后恢复中键复制。");
             if (LogPathLabelTextBlock != null) LogPathLabelTextBlock.Text = loc.GetString("LogPathLabel", "日志存储路径");
             if (OpenLogButton != null) OpenLogButton.Content = loc.GetString("ButtonOpenDirectory", "打开日志目录");
             if (LogPathTextBlock != null) LogPathTextBlock.Text = CrashLogger.GetLogPath();
@@ -161,8 +168,24 @@ namespace NihongoVocab.Views
             }
 
             UpdateSoundUI();
-            _ = RefreshBackupsListAsync();
-            _ = LoadPairedDevicesAsync();
+        }
+
+        private void UpdateYomitanUI()
+        {
+            if (YomitanMiddleClickToggleSwitch == null) return;
+            _isUpdatingYomitanUI = true;
+            try
+            {
+                YomitanMiddleClickToggleSwitch.IsOn = MiddleClickLookupService.IsEnabled;
+                string toggleOn = LocalizationService.Instance.GetString("ToggleOn", "开");
+                string toggleOff = LocalizationService.Instance.GetString("ToggleOff", "关");
+                YomitanMiddleClickToggleSwitch.OnContent = toggleOn;
+                YomitanMiddleClickToggleSwitch.OffContent = toggleOff;
+            }
+            finally
+            {
+                _isUpdatingYomitanUI = false;
+            }
         }
 
         protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -192,6 +215,13 @@ namespace NihongoVocab.Views
             {
                 DayRolloverComboBox.SelectedIndex = currentRollover;
             }
+            UpdateYomitanUI();
+        }
+
+        private void YomitanMiddleClickToggleSwitch_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isUpdatingYomitanUI || YomitanMiddleClickToggleSwitch == null) return;
+            _ = MiddleClickLookupService.SetEnabledAsync(YomitanMiddleClickToggleSwitch.IsOn);
         }
 
         private void DayRolloverComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -270,38 +300,23 @@ namespace NihongoVocab.Views
 
                 if (res == ContentDialogResult.Primary)
                 {
-                    await SyncServiceController.Instance.SetMaintenanceModeAsync(true);
-                    bool wasRunning = await SyncServiceController.Instance.IsServiceRunningAsync();
-                    if (wasRunning)
-                    {
-                        await SyncServiceController.Instance.StopServiceAsync();
-                    }
-
-                    try
+                    await ExecuteWithMaintenanceGuardAsync(async () =>
                     {
                         await ViewModel.ClearAllDataAsync();
                         await RefreshBackupsListAsync();
+                    });
 
-                        var tip = new ContentDialog
-                        {
-                            Title = loc.GetString("ButtonConfirm", "确定"),
-                            Content = DialogHelper.CreateTextBlockContent(loc.GetString("MsgClearDataSuccess", "所有单词、词单及复习数据已完全清空，同步纪元已重置。")),
-                            CloseButtonText = loc.GetString("ButtonClose", "关闭"),
-                            XamlRoot = this.XamlRoot,
-                            RequestedTheme = Converters.ThemeHelper.GetActualTheme()
-                        };
-                        MainWindow.RegisterActiveDialog(tip);
-                        await tip.ShowAsync();
-                        MainWindow.UnregisterActiveDialog(tip);
-                    }
-                    finally
+                    var tip = new ContentDialog
                     {
-                        if (wasRunning)
-                        {
-                            await SyncServiceController.Instance.StartServiceAsync();
-                        }
-                        await SyncServiceController.Instance.SetMaintenanceModeAsync(false);
-                    }
+                        Title = loc.GetString("ButtonConfirm", "确定"),
+                        Content = DialogHelper.CreateTextBlockContent(loc.GetString("MsgClearDataSuccess", "所有单词、词单及复习数据已完全清空，同步纪元已重置。")),
+                        CloseButtonText = loc.GetString("ButtonClose", "关闭"),
+                        XamlRoot = this.XamlRoot,
+                        RequestedTheme = Converters.ThemeHelper.GetActualTheme()
+                    };
+                    MainWindow.RegisterActiveDialog(tip);
+                    await tip.ShowAsync();
+                    MainWindow.UnregisterActiveDialog(tip);
                 }
             }
             catch (Exception ex)
@@ -321,15 +336,40 @@ namespace NihongoVocab.Views
             }
         }
 
+        private async Task ExecuteWithMaintenanceGuardAsync(Func<Task> action)
+        {
+            await SyncServiceController.Instance.SetMaintenanceModeAsync(true);
+            bool wasRunning = await SyncServiceController.Instance.IsServiceRunningAsync();
+            try
+            {
+                if (wasRunning && !await SyncServiceController.Instance.StopServiceAsync())
+                    throw new InvalidOperationException("无法停止同步服务，已取消数据库维护。");
+                await action();
+            }
+            finally
+            {
+                if (wasRunning)
+                {
+                    await SyncServiceController.Instance.StartServiceAsync();
+                }
+                await SyncServiceController.Instance.SetMaintenanceModeAsync(false);
+            }
+        }
+
         private async Task RestoreSpecificSnapshotAsync(string backupPath)
         {
             try
             {
                 var loc = LocalizationService.Instance;
+                DateTime snapshotWriteTime = File.GetLastWriteTime(backupPath);
+                string formattedTime = snapshotWriteTime.ToString("yyyy-MM-dd HH:mm:ss");
                 var confirmDialog = new ContentDialog
                 {
                     Title = loc.GetString("RestoreConfirmTitle", "确认还原此数据库快照？"),
-                    Content = DialogHelper.CreateTextBlockContent(string.Format(loc.GetString("RestoreConfirmContent", "即将还原备份文件：\n{0}\n\n当前数据库将被此快照覆盖（系统会在还原前自动生成一份 pre_restore 紧急恢复文件，并生成新同步纪元防止手机反向覆写）。\n\n是否确认还原？"), Path.GetFileName(backupPath))),
+                    Content = DialogHelper.CreateTextBlockContent(string.Format(
+                        loc.GetString("RestoreConfirmContent", "此操作将当前数据库内容替换为所选快照的状态。在覆盖前，系统会自动为您生成一份当前的紧急备份镜像。\n\n还原目标：{0}\n快照时间：{1}\n\n是否确认继续还原？"),
+                        Path.GetFileName(backupPath),
+                        formattedTime)),
                     PrimaryButtonText = loc.GetString("ButtonConfirmRestore", "确认还原"),
                     CloseButtonText = loc.GetString("ButtonCancel", "取消"),
                     DefaultButton = ContentDialogButton.Close,
@@ -343,46 +383,27 @@ namespace NihongoVocab.Views
 
                 if (res == ContentDialogResult.Primary)
                 {
-                    await SyncServiceController.Instance.SetMaintenanceModeAsync(true);
-                    bool wasRunning = await SyncServiceController.Instance.IsServiceRunningAsync();
-                    if (wasRunning)
+                    bool success = false;
+                    await ExecuteWithMaintenanceGuardAsync(async () =>
                     {
-                        await SyncServiceController.Instance.StopServiceAsync();
-                    }
+                        success = await _dbService.RestoreFromBackupFileAsync(backupPath, promoteEpoch: true, snapshotTime: snapshotWriteTime);
+                    });
 
-                    try
+                    var tip = new ContentDialog
                     {
-                        bool success = await _dbService.RestoreFromBackupFileAsync(backupPath);
-                        if (success)
-                        {
-                            DateTime fileTime = File.GetCreationTime(backupPath);
-                            await _dbService.ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync(fileTime);
-                        }
+                        Title = success ? loc.GetString("RestoreSuccessTitle", "快照还原成功") : loc.GetString("RestoreFailedTitle", "还原失败"),
+                        Content = DialogHelper.CreateTextBlockContent(success
+                            ? loc.GetString("RestoreSuccessMsg", "数据库已成功还原，所有词单、生词与学习进度已刷新，并已建立全新权威纪元锁定防覆盖。")
+                            : string.Format(loc.GetString("RestoreFailedMsg", "数据库还原失败: {0}"), loc.GetString("RestoreSnapshotErrorDetail", "请查看运行日志"))),
+                        CloseButtonText = loc.GetString("ButtonClose", "关闭"),
+                        XamlRoot = this.XamlRoot,
+                        RequestedTheme = Converters.ThemeHelper.GetActualTheme()
+                    };
+                    MainWindow.RegisterActiveDialog(tip);
+                    await tip.ShowAsync();
+                    MainWindow.UnregisterActiveDialog(tip);
 
-                        var tip = new ContentDialog
-                        {
-                            Title = success ? loc.GetString("RestoreSuccessTitle", "快照还原成功") : loc.GetString("RestoreFailedTitle", "还原失败"),
-                            Content = DialogHelper.CreateTextBlockContent(success
-                                ? loc.GetString("RestoreSuccessMsg", "数据库已成功还原，所有词单、生词与学习进度已刷新，并已建立全新权威纪元锁定防覆盖。")
-                                : loc.GetString("RestoreFailedMsg", "还原快照时发生错误，请查看运行日志。")),
-                            CloseButtonText = loc.GetString("ButtonClose", "关闭"),
-                            XamlRoot = this.XamlRoot,
-                            RequestedTheme = Converters.ThemeHelper.GetActualTheme()
-                        };
-                        MainWindow.RegisterActiveDialog(tip);
-                        await tip.ShowAsync();
-                        MainWindow.UnregisterActiveDialog(tip);
-
-                        await RefreshBackupsListAsync();
-                    }
-                    finally
-                    {
-                        if (wasRunning)
-                        {
-                            await SyncServiceController.Instance.StartServiceAsync();
-                        }
-                        await SyncServiceController.Instance.SetMaintenanceModeAsync(false);
-                    }
+                    await RefreshBackupsListAsync();
                 }
             }
             catch (Exception ex)
@@ -402,7 +423,7 @@ namespace NihongoVocab.Views
                     Title = backupPath != null ? loc.GetString("BackupSuccessTitle", "快照创建成功") : loc.GetString("BackupFailedTitle", "快照创建失败"),
                     Content = DialogHelper.CreateTextBlockContent(backupPath != null
                         ? string.Format(loc.GetString("BackupSuccessMsg", "数据安全快照已成功创建：\n{0}"), Path.GetFileName(backupPath))
-                        : loc.GetString("BackupFailedMsg", "创建数据快照失败，请检查磁盘空间或日志。")),
+                        : string.Format(loc.GetString("BackupFailedMsg", "创建备份快照失败: {0}"), loc.GetString("BackupErrorDetail", "请检查磁盘空间或日志"))),
                     CloseButtonText = loc.GetString("ButtonClose", "关闭"),
                     XamlRoot = this.XamlRoot,
                     RequestedTheme = Converters.ThemeHelper.GetActualTheme()
@@ -451,46 +472,27 @@ namespace NihongoVocab.Views
 
                     if (res == ContentDialogResult.Primary)
                     {
-                        await SyncServiceController.Instance.SetMaintenanceModeAsync(true);
-                        bool wasRunning = await SyncServiceController.Instance.IsServiceRunningAsync();
-                        if (wasRunning)
+                        bool success = false;
+                        await ExecuteWithMaintenanceGuardAsync(async () =>
                         {
-                            await SyncServiceController.Instance.StopServiceAsync();
-                        }
+                            success = await _dbService.RestoreFromBackupFileAsync(file.Path, promoteEpoch: true);
+                        });
 
-                        try
+                        var tip = new ContentDialog
                         {
-                            bool success = await _dbService.RestoreFromBackupFileAsync(file.Path);
-                            if (success)
-                            {
-                                DateTime fileTime = File.GetCreationTime(file.Path);
-                                await _dbService.ApplyMaintenanceRestoredEpochAndPromoteTimestampsAsync(fileTime);
-                            }
+                            Title = success ? loc.GetString("RestoreSuccessTitle", "数据库还原成功") : loc.GetString("RestoreFailedTitle", "还原失败"),
+                            Content = DialogHelper.CreateTextBlockContent(success
+                                ? loc.GetString("RestoreSuccessMsg", "外部数据库已成功还原，所有词单、生词与学习进度已刷新，并已建立全新权威纪元锁定防覆盖。")
+                                : string.Format(loc.GetString("RestoreFailedMsg", "数据库还原失败: {0}"), loc.GetString("RestoreExternalErrorDetail", "请确认文件是否为有效的 SQLite 数据库"))),
+                            CloseButtonText = loc.GetString("ButtonClose", "关闭"),
+                            XamlRoot = this.XamlRoot,
+                            RequestedTheme = Converters.ThemeHelper.GetActualTheme()
+                        };
+                        MainWindow.RegisterActiveDialog(tip);
+                        await tip.ShowAsync();
+                        MainWindow.UnregisterActiveDialog(tip);
 
-                            var tip = new ContentDialog
-                            {
-                                Title = success ? loc.GetString("RestoreSuccessTitle", "数据库还原成功") : loc.GetString("RestoreFailedTitle", "还原失败"),
-                                Content = DialogHelper.CreateTextBlockContent(success
-                                    ? loc.GetString("RestoreSuccessMsg", "外部数据库已成功还原，所有词单、生词与学习进度已刷新，并已建立全新权威纪元锁定防覆盖。")
-                                    : loc.GetString("RestoreFailedMsg", "还原外部文件时发生错误，请确认文件是否为有效的 SQLite 数据库。")),
-                                CloseButtonText = loc.GetString("ButtonClose", "关闭"),
-                                XamlRoot = this.XamlRoot,
-                                RequestedTheme = Converters.ThemeHelper.GetActualTheme()
-                            };
-                            MainWindow.RegisterActiveDialog(tip);
-                            await tip.ShowAsync();
-                            MainWindow.UnregisterActiveDialog(tip);
-
-                            await RefreshBackupsListAsync();
-                        }
-                        finally
-                        {
-                            if (wasRunning)
-                            {
-                                await SyncServiceController.Instance.StartServiceAsync();
-                            }
-                            await SyncServiceController.Instance.SetMaintenanceModeAsync(false);
-                        }
+                        await RefreshBackupsListAsync();
                     }
                 }
             }
@@ -500,18 +502,64 @@ namespace NihongoVocab.Views
             }
         }
 
-        private Task RefreshBackupsListAsync()
+        private async Task RefreshBackupsListAsync()
         {
             try
             {
-                var backups = _dbService.GetAvailableBackups();
                 var loc = LocalizationService.Instance;
+                string badgeAuto = loc.GetString("SnapshotTypeAuto", "自动快照");
+                string badgePrePull = loc.GetString("SnapshotTypePrePull", "拉取前镜像");
+                string badgePreRestore = loc.GetString("SnapshotTypePreRestore", "还原前镜像");
+                string badgeManual = loc.GetString("SnapshotTypeManual", "手动快照");
+                string restoreText = loc.GetString("ButtonRestore", "还原");
+                string deleteText = loc.GetString("ButtonDelete", "删除");
+
+                var items = await Task.Run(() =>
+                {
+                    var backups = _dbService.GetAvailableBackups();
+                    var list = new List<BackupSnapshotItem>(backups.Count);
+                    foreach (var bPath in backups)
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(bPath);
+                            string sizeStr = fi.Length >= 1024 * 1024
+                                ? $"{(fi.Length / (1024.0 * 1024.0)):F2} MB"
+                                : $"{(fi.Length / 1024.0):F1} KB";
+
+                            string fn = fi.Name;
+                            string badge;
+                            if (fn.StartsWith("vocab_auto_"))
+                                badge = badgeAuto;
+                            else if (fn.Contains("pre_pull"))
+                                badge = badgePrePull;
+                            else if (fn.Contains("pre_restore"))
+                                badge = badgePreRestore;
+                            else
+                                badge = badgeManual;
+
+                            list.Add(new BackupSnapshotItem
+                            {
+                                FilePath = bPath,
+                                FileName = fn,
+                                FormattedTime = fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                                FormattedSize = sizeStr,
+                                BadgeText = badge,
+                                CreationTime = fi.LastWriteTime,
+                                ActionRestoreText = restoreText,
+                                ActionDeleteText = deleteText
+                            });
+                        }
+                        catch { }
+                    }
+                    return list;
+                });
 
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (BackupSnapshotsListView == null || NoSnapshotsPanel == null) return;
 
-                    if (backups.Count == 0)
+                    if (items.Count == 0)
                     {
                         BackupSnapshotsListView.ItemsSource = null;
                         BackupSnapshotsListView.Visibility = Visibility.Collapsed;
@@ -519,42 +567,6 @@ namespace NihongoVocab.Views
                     }
                     else
                     {
-                        var items = new List<BackupSnapshotItem>();
-                        foreach (var bPath in backups)
-                        {
-                            try
-                            {
-                                var fi = new FileInfo(bPath);
-                                string sizeStr = fi.Length >= 1024 * 1024
-                                    ? $"{(fi.Length / (1024.0 * 1024.0)):F2} MB"
-                                    : $"{(fi.Length / 1024.0):F1} KB";
-
-                                string fn = fi.Name;
-                                string badge;
-                                if (fn.StartsWith("vocab_auto_"))
-                                    badge = loc.GetString("SnapshotTypeAuto", "自动快照");
-                                else if (fn.Contains("pre_pull"))
-                                    badge = loc.GetString("SnapshotTypePrePull", "拉取前镜像");
-                                else if (fn.Contains("pre_restore"))
-                                    badge = loc.GetString("SnapshotTypePreRestore", "还原前镜像");
-                                else
-                                    badge = loc.GetString("SnapshotTypeManual", "手动快照");
-
-                                items.Add(new BackupSnapshotItem
-                                {
-                                    FilePath = bPath,
-                                    FileName = fn,
-                                    FormattedTime = fi.CreationTime.ToString("yyyy-MM-dd HH:mm:ss"),
-                                    FormattedSize = sizeStr,
-                                    BadgeText = badge,
-                                    CreationTime = fi.CreationTime,
-                                    ActionRestoreText = loc.GetString("ButtonRestore", "还原"),
-                                    ActionDeleteText = loc.GetString("ButtonDelete", "删除")
-                                });
-                            }
-                            catch { }
-                        }
-
                         BackupSnapshotsListView.ItemsSource = items;
                         BackupSnapshotsListView.Visibility = Visibility.Visible;
                         NoSnapshotsPanel.Visibility = Visibility.Collapsed;
@@ -565,7 +577,6 @@ namespace NihongoVocab.Views
             {
                 CrashLogger.LogException(ex, "SettingsPage.RefreshBackupsListAsync");
             }
-            return Task.CompletedTask;
         }
 
         private async void DeleteSnapshotItem_Click(object sender, RoutedEventArgs e)
@@ -815,14 +826,22 @@ namespace NihongoVocab.Views
         private async Task UpdateSyncServiceUIAsync()
         {
             bool isRunning = await SyncServiceController.Instance.IsServiceRunningAsync();
-            UpdateSyncStatusUI(isRunning);
-            if (SyncAutostartToggleSwitch != null)
+            _isUpdatingSyncUI = true;
+            try
             {
-                SyncAutostartToggleSwitch.IsOn = SyncServiceController.Instance.IsAutostartEnabled();
+                UpdateSyncStatusUI(isRunning);
+                if (SyncAutostartToggleSwitch != null)
+                {
+                    SyncAutostartToggleSwitch.IsOn = SyncServiceController.Instance.IsAutostartEnabled();
+                }
+                if (SyncOnStudyToggleSwitch != null)
+                {
+                    SyncOnStudyToggleSwitch.IsOn = UserPreferenceService.Instance.GetBool("Sync_AutoSyncOnStudy", true);
+                }
             }
-            if (SyncOnStudyToggleSwitch != null)
+            finally
             {
-                SyncOnStudyToggleSwitch.IsOn = UserPreferenceService.Instance.GetBool("Sync_AutoSyncOnStudy", true);
+                _isUpdatingSyncUI = false;
             }
         }
 
@@ -830,7 +849,16 @@ namespace NihongoVocab.Views
         {
             if (SyncServiceToggleSwitch != null && SyncServiceToggleSwitch.IsOn != isRunning)
             {
-                SyncServiceToggleSwitch.IsOn = isRunning;
+                bool prevGuard = _isUpdatingSyncUI;
+                _isUpdatingSyncUI = true;
+                try
+                {
+                    SyncServiceToggleSwitch.IsOn = isRunning;
+                }
+                finally
+                {
+                    _isUpdatingSyncUI = prevGuard;
+                }
             }
 
             if (SyncServiceStatusDot != null)
@@ -849,24 +877,33 @@ namespace NihongoVocab.Views
 
         private async void SyncServiceToggleSwitch_Toggled(object sender, RoutedEventArgs e)
         {
+            if (_isUpdatingSyncUI) return;
             if (sender is ToggleSwitch ts)
             {
-                bool target = ts.IsOn;
-                bool current = await SyncServiceController.Instance.IsServiceRunningAsync();
-                if (target && !current)
+                try
                 {
-                    await SyncServiceController.Instance.StartServiceAsync();
+                    bool target = ts.IsOn;
+                    bool current = await SyncServiceController.Instance.IsServiceRunningAsync();
+                    if (target && !current)
+                    {
+                        await SyncServiceController.Instance.StartServiceAsync();
+                    }
+                    else if (!target && current)
+                    {
+                        await SyncServiceController.Instance.StopServiceAsync();
+                    }
+                    await UpdateSyncServiceUIAsync();
                 }
-                else if (!target && current)
+                catch (Exception ex)
                 {
-                    await SyncServiceController.Instance.StopServiceAsync();
+                    CrashLogger.LogException(ex, "SettingsPage.SyncServiceToggleSwitch_Toggled");
                 }
-                await UpdateSyncServiceUIAsync();
             }
         }
 
         private void SyncAutostartToggleSwitch_Toggled(object sender, RoutedEventArgs e)
         {
+            if (_isUpdatingSyncUI) return;
             if (sender is ToggleSwitch ts)
             {
                 SyncServiceController.Instance.SetAutostart(ts.IsOn);
@@ -875,6 +912,7 @@ namespace NihongoVocab.Views
 
         private void SyncOnStudyToggleSwitch_Toggled(object sender, RoutedEventArgs e)
         {
+            if (_isUpdatingSyncUI) return;
             if (sender is ToggleSwitch ts)
             {
                 DatabaseService.IsAutoSyncOnStudyEnabled = ts.IsOn;
@@ -920,9 +958,7 @@ namespace NihongoVocab.Views
                 string text = PairingCodeTextBlock?.Text?.Replace(" ", string.Empty) ?? string.Empty;
                 if (!string.IsNullOrWhiteSpace(text) && text != "------")
                 {
-                    var pkg = new DataPackage();
-                    pkg.SetText(text);
-                    Clipboard.SetContent(pkg);
+                    ClipboardHelper.CopyText(text);
                 }
             }
             catch (Exception ex)

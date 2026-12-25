@@ -99,7 +99,7 @@ dotnet run --project Tampo.csproj
 ```powershell
 powershell -ExecutionPolicy Bypass -File ".\build_publish.ps1"
 ```
-脚本将清理构建缓存、同步 XBF/PRI/静态资源，并在 `Setup/` 目录下生成独立的单文件分发安装包 `Tampo_Setup_v1.5.3.exe` 和更新包 `Tampo_Update_v1.5.3.exe`。
+脚本将清理构建缓存、同步 XBF/PRI/静态资源，并在 `Setup/` 目录下生成独立的单文件分发安装包 `Tampo_Setup_v1.6.0.exe` 和更新包 `Tampo_Update_v1.6.0.exe`。
 
 ---
 

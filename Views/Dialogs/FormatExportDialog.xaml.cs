@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using NihongoVocab.Models;
 using NihongoVocab.Services;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Pickers;
 
 namespace NihongoVocab.Views.Dialogs
@@ -14,6 +13,8 @@ namespace NihongoVocab.Views.Dialogs
     {
         private readonly ExportPresetManager _presetManager;
         private readonly List<Word> _words;
+        private DispatcherTimer? _copyFeedbackTimer;
+        private DispatcherTimer? _exportFeedbackTimer;
 
         public FormatExportDialog(IEnumerable<Word> words)
         {
@@ -24,6 +25,12 @@ namespace NihongoVocab.Views.Dialogs
             this.Resources["ContentDialogMaxWidth"] = 920.0;
             _presetManager = ExportPresetManager.Instance;
             _words = words?.ToList() ?? new List<Word>();
+
+            this.Closed += (_, _) =>
+            {
+                _copyFeedbackTimer?.Stop();
+                _exportFeedbackTimer?.Stop();
+            };
 
             UpdateLocalizedStrings();
             RefreshPresets();
@@ -197,22 +204,20 @@ namespace NihongoVocab.Views.Dialogs
                 text = GenerateExportText(PresetPatternInput?.Text ?? string.Empty, PresetReplacementInput?.Text ?? string.Empty);
             }
 
-            var dataPackage = new DataPackage();
-            dataPackage.SetText(text);
-            Clipboard.SetContent(dataPackage);
-
-            SoundService.Instance.PlayCopySound();
+            if (!ClipboardHelper.CopyText(text))
+            {
+                return;
+            }
 
             var loc = LocalizationService.Instance;
             CopyAllButtonText.Text = loc.GetString("ButtonCopied", "已复制！");
 
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
-            timer.Tick += (s, args) =>
+            _copyFeedbackTimer ??= CreateFeedbackTimer(TimeSpan.FromSeconds(1.5), () =>
             {
-                timer.Stop();
                 CopyAllButtonText.Text = loc.GetString("ButtonCopyToClipboard", "复制到剪贴板");
-            };
-            timer.Start();
+            });
+            _copyFeedbackTimer.Stop();
+            _copyFeedbackTimer.Start();
         }
 
         private async void ExportFileButton_Click(object sender, RoutedEventArgs e)
@@ -245,19 +250,29 @@ namespace NihongoVocab.Views.Dialogs
                     var loc = LocalizationService.Instance;
                     ExportFileButtonText.Text = loc.GetString("ButtonExportSuccess", "已保存！");
 
-                    var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-                    timer.Tick += (s, args) =>
+                    _exportFeedbackTimer ??= CreateFeedbackTimer(TimeSpan.FromSeconds(2), () =>
                     {
-                        timer.Stop();
                         ExportFileButtonText.Text = loc.GetString("ButtonExportToFile", "导出为文件...");
-                    };
-                    timer.Start();
+                    });
+                    _exportFeedbackTimer.Stop();
+                    _exportFeedbackTimer.Start();
                 }
             }
             catch (Exception ex)
             {
                 CrashLogger.LogException(ex, "FormatExportDialog.ExportFileButton_Click");
             }
+        }
+
+        private static DispatcherTimer CreateFeedbackTimer(TimeSpan interval, Action onElapsed)
+        {
+            var timer = new DispatcherTimer { Interval = interval };
+            timer.Tick += (s, args) =>
+            {
+                timer.Stop();
+                onElapsed();
+            };
+            return timer;
         }
     }
 }

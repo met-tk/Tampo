@@ -41,7 +41,16 @@ namespace NihongoVocab.Views
             // 关键：确保导航时复用同一页面实例，避免多次构造
             this.NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
             RestorePreferences();
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+            this.Loaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+                UpdateLocalizedStrings();
+            };
+            this.Unloaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+            };
             UpdateLocalizedStrings();
 
             // --- 顶部工具栏 ---
@@ -87,6 +96,7 @@ namespace NihongoVocab.Views
             ColumnSplitter.PointerPressed += ColumnSplitter_PointerPressed;
             ColumnSplitter.PointerMoved += ColumnSplitter_PointerMoved;
             ColumnSplitter.PointerReleased += ColumnSplitter_PointerReleased;
+            ColumnSplitter.PointerCaptureLost += ColumnSplitter_PointerCaptureLost;
 
             // --- RowSplitter 拖拽 ---
             RowSplitter.PointerEntered += RowSplitter_PointerEntered;
@@ -94,6 +104,7 @@ namespace NihongoVocab.Views
             RowSplitter.PointerPressed += RowSplitter_PointerPressed;
             RowSplitter.PointerMoved += RowSplitter_PointerMoved;
             RowSplitter.PointerReleased += RowSplitter_PointerReleased;
+            RowSplitter.PointerCaptureLost += RowSplitter_PointerCaptureLost;
 
             // --- 右侧搜索与多选 ---
             WordSearchBox.TextChanged += WordSearchBox_TextChanged;
@@ -121,7 +132,7 @@ namespace NihongoVocab.Views
 
         private void OnLanguageChanged(object? sender, EventArgs e)
         {
-            UpdateLocalizedStrings();
+            DispatcherQueue.TryEnqueue(UpdateLocalizedStrings);
         }
 
         private void UpdateLocalizedStrings()
@@ -290,10 +301,23 @@ namespace NihongoVocab.Views
 
         private void ColumnSplitter_PointerReleased(object sender, PointerRoutedEventArgs e)
         {
+            FinishColumnResize(e.Pointer, releaseCapture: true);
+        }
+
+        private void ColumnSplitter_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+        {
+            FinishColumnResize(null, releaseCapture: false);
+        }
+
+        private void FinishColumnResize(Pointer? pointer, bool releaseCapture)
+        {
             if (_isResizing)
             {
                 _isResizing = false;
-                ColumnSplitter.ReleasePointerCapture(e.Pointer);
+                if (releaseCapture && pointer != null)
+                {
+                    ColumnSplitter.ReleasePointerCapture(pointer);
+                }
                 ProtectedCursor = null;
                 UserPreferenceService.Instance.SetDouble("WordLists_MasterColumnWidth", MasterColumn.ActualWidth);
             }
@@ -339,10 +363,23 @@ namespace NihongoVocab.Views
 
         private void RowSplitter_PointerReleased(object sender, PointerRoutedEventArgs e)
         {
+            FinishRowResize(e.Pointer, releaseCapture: true);
+        }
+
+        private void RowSplitter_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+        {
+            FinishRowResize(null, releaseCapture: false);
+        }
+
+        private void FinishRowResize(Pointer? pointer, bool releaseCapture)
+        {
             if (_isRowResizing)
             {
                 _isRowResizing = false;
-                RowSplitter.ReleasePointerCapture(e.Pointer);
+                if (releaseCapture && pointer != null)
+                {
+                    RowSplitter.ReleasePointerCapture(pointer);
+                }
                 ProtectedCursor = null;
                 UserPreferenceService.Instance.SetDouble("WordLists_TreeRowHeight", TreeRow.ActualHeight);
             }

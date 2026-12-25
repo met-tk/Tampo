@@ -1,11 +1,14 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import '../models/word_models.dart';
 import '../services/db_service.dart';
 import '../services/event_service.dart';
 
 import '../services/tts_service.dart';
+import '../widgets/tts_auto_toggle_action.dart';
 
 class StudyPage extends StatefulWidget {
   const StudyPage({super.key});
@@ -18,11 +21,13 @@ class StudyPageState extends State<StudyPage> {
   final DatabaseService _db = DatabaseService.instance;
   final ScrollController _scrollController = ScrollController();
   StreamSubscription? _eventSub;
+  int _loadToken = 0;
 
   List<Word> _dueWords = [];
   List<WordList> _wordLists = [];
   bool _isLoading = true;
   bool _isSubmitting = false;
+  bool _loadFailed = false;
 
   int? _selectedListId;
 
@@ -36,7 +41,7 @@ class StudyPageState extends State<StudyPage> {
     _loadData();
     _eventSub = DataEventService.instance.onDataChanged.listen((_) {
       if (mounted) {
-        _loadData();
+        _loadData(silent: true);
       }
     });
   }
@@ -48,29 +53,46 @@ class StudyPageState extends State<StudyPage> {
     super.dispose();
   }
 
-  Future<void> _loadData() async {
-    setState(() => _isLoading = true);
-    final lists = await _db.getAllWordLists();
-    if (_selectedListId != null && !lists.any((l) => l.id == _selectedListId)) {
-      _selectedListId = null;
+  Future<void> _loadData({bool silent = false}) async {
+    if (_isSubmitting) return;
+    final int token = ++_loadToken;
+    if (!silent && mounted) {
+      setState(() => _isLoading = true);
     }
-    final queue = await _db.getStudyQueue(listId: _selectedListId);
+    try {
+      final session = await _db.getStudySession(listId: _selectedListId);
+      final lists = session.lists;
+      int? targetListId = _selectedListId;
+      if (targetListId != null && !lists.any((l) => l.id == targetListId)) {
+        targetListId = null;
+      }
+      final queue = session.queue;
 
-    if (mounted) {
-      setState(() {
-        _wordLists = lists;
-        _dueWords = queue;
-        _isLoading = false;
-        // 清理已不在当前待学习队列中的暂存
-        final currentIds = queue.map((w) => w.id).toSet();
-        _pendingRatings.removeWhere((id, _) => !currentIds.contains(id));
-      });
+      if (mounted && token == _loadToken) {
+        setState(() {
+          _selectedListId = targetListId;
+          _loadFailed = false;
+          _wordLists = lists;
+          _dueWords = queue;
+          _isLoading = false;
+          // 清理已不在当前待学习队列中的暂存
+          final currentIds = queue.map((w) => w.id).toSet();
+          _pendingRatings.removeWhere((id, _) => !currentIds.contains(id));
+        });
+      }
+    } catch (_) {
+      if (mounted && token == _loadToken) setState(() => _loadFailed = true);
+    } finally {
+      if (mounted && token == _loadToken && _isLoading) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
   /// 点击单词卡任意区域：切换标记状态（未标记 -> 标记为记得；已标记 -> 取消标记移除暂存）
   /// 无论未标记还是已标记：均统一触发轻触震动反馈与自动发音
   void _onCardTap(Word word, int index, bool isMarked) {
+    if (_isSubmitting) return;
     HapticFeedback.lightImpact();
 
     if (TtsService.instance.isAutoEnabled) {
@@ -86,7 +108,10 @@ class StudyPageState extends State<StudyPage> {
       if (index > 0 && _scrollController.hasClients) {
         const cardHeight = 98.0;
         final maxScroll = _scrollController.position.maxScrollExtent;
-        final target = (_scrollController.offset + cardHeight).clamp(0.0, maxScroll);
+        final target = (_scrollController.offset + cardHeight).clamp(
+          0.0,
+          maxScroll,
+        );
         _scrollController.animateTo(
           target,
           duration: const Duration(milliseconds: 260),
@@ -102,69 +127,40 @@ class StudyPageState extends State<StudyPage> {
 
   /// 批量结算提交
   Future<void> _handleSubmit() async {
-    if (_pendingRatings.isEmpty) return;
-
+    if (_pendingRatings.isEmpty || _isSubmitting || _loadFailed) return;
+    final batch = Map<int, int>.unmodifiable(_pendingRatings);
+    ++_loadToken;
     setState(() => _isSubmitting = true);
-
     try {
-      final batchNow = DateTime.now();
-      final entries = _pendingRatings.entries.toList();
-      for (final entry in entries) {
-        final wordId = entry.key;
-        final rating = entry.value;
-
-        final matches = _dueWords.where((w) => w.id == wordId);
-        if (matches.isEmpty) continue;
-        final word = matches.first;
-
-        if (rating == 4) {
-          // 标记为已掌握
-          await _db.updateWordState(word.id, WordLearningState.mastered);
-        } else {
-          // 记得(3) 或 忘记(1) 进行 FSRS 复习计算（统一使用批次起始时间防止跨午夜分裂）
-          await _db.reviewWordFSRS(word, rating, now: batchNow);
-        }
-      }
-
-      final count = _pendingRatings.length;
-      _pendingRatings.clear();
+      final count = await _db.commitStudyBatch(batch, listId: _selectedListId);
+      _pendingRatings.removeWhere((id, rating) => batch[id] == rating);
       DataEventService.instance.notify('review_submitted');
-
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('成功结算 $count 个单词的学习记录！'),
+            content: Text('已提交 $count 个单词'),
             duration: const Duration(seconds: 2),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('提交失败: $e'), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(e is StateError ? '待学队列已变化，请核对后重试' : '提交失败，已保留暂存评分'),
+          ),
         );
       }
     } finally {
       if (mounted) {
         setState(() => _isSubmitting = false);
+        await _loadData(silent: true);
       }
     }
   }
 
   /// 长按仅复制单词
-  void _copyWord(Word word) {
-    Clipboard.setData(ClipboardData(text: word.text));
-    HapticFeedback.mediumImpact();
-    ScaffoldMessenger.of(context).clearSnackBars();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已复制「${word.text}」到剪贴板'),
-        duration: const Duration(seconds: 1),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
+  void _copyWord(Word word) => copyWordWithSnackBar(context, word.text);
 
   @override
   Widget build(BuildContext context) {
@@ -177,65 +173,27 @@ class StudyPageState extends State<StudyPage> {
         title: const Text('学习'),
         actions: [
           // 自动发音切换按钮
-          ValueListenableBuilder<bool>(
-            valueListenable: TtsService.instance.autoEnabledNotifier,
-            builder: (context, isAuto, _) {
-              return IconButton(
-                icon: Icon(
-                  isAuto ? Icons.volume_up : Icons.volume_off_outlined,
-                  size: 20,
-                ),
-                tooltip: isAuto ? '自动发音：已开启' : '自动发音：已关闭',
-                onPressed: () {
-                  TtsService.instance.toggleAutoEnabled();
-                  HapticFeedback.lightImpact();
-                  ScaffoldMessenger.of(context).clearSnackBars();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        TtsService.instance.isAutoEnabled ? '已开启点击自动发音' : '已关闭点击自动发音',
-                      ),
-                      duration: const Duration(seconds: 1),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                },
-              );
-            },
-          ),
+          const TtsAutoToggleAction(),
           // 当有待提交项时显示【取消】与【提交 (X)】按钮
           if (pendingCount > 0) ...[
-            TextButton(
+            IconButton(
+              tooltip: '取消暂存',
+              icon: const Icon(Icons.close),
               onPressed: _isSubmitting
                   ? null
-                  : () {
-                      setState(() {
-                        _pendingRatings.clear();
-                      });
-                      HapticFeedback.selectionClick();
-                    },
-              child: const Text('取消', style: TextStyle(color: Colors.grey)),
+                  : () => setState(_pendingRatings.clear),
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
-              child: ElevatedButton.icon(
-                icon: _isSubmitting
-                    ? SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: theme.colorScheme.onPrimary),
-                      )
-                    : const Icon(Icons.check, size: 16),
-                label: Text('提交 ($pendingCount)'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: theme.colorScheme.primary,
-                  foregroundColor: theme.colorScheme.onPrimary,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                ),
-                onPressed: _isSubmitting ? null : _handleSubmit,
-              ),
+            IconButton.filled(
+              tooltip: '提交 $pendingCount 个单词',
+              icon: _isSubmitting
+                  ? const SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.check),
+              onPressed: _isSubmitting || _loadFailed ? null : _handleSubmit,
             ),
+            const SizedBox(width: 8),
           ],
         ],
       ),
@@ -266,22 +224,32 @@ class StudyPageState extends State<StudyPage> {
                               children: [
                                 Text(
                                   '$totalDue',
-                                  style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+                                  style: const TextStyle(
+                                    fontSize: 24,
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                                 const SizedBox(width: 6),
                                 Text(
                                   '词待复习',
-                                  style: TextStyle(fontSize: 12, color: theme.hintColor),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: theme.hintColor,
+                                  ),
                                 ),
                               ],
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              pendingCount > 0 ? '已暂存 $pendingCount 词，右上角提交' : '点击卡片发音，点击标记复习',
+                              pendingCount > 0 ? '已暂存 $pendingCount 词' : '',
                               style: TextStyle(
                                 fontSize: 11,
-                                color: pendingCount > 0 ? theme.colorScheme.primary : theme.hintColor,
-                                fontWeight: pendingCount > 0 ? FontWeight.w600 : FontWeight.normal,
+                                color: pendingCount > 0
+                                    ? theme.colorScheme.primary
+                                    : theme.hintColor,
+                                fontWeight: pendingCount > 0
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
                               ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -298,25 +266,43 @@ class StudyPageState extends State<StudyPage> {
                             isExpanded: true,
                             isDense: true,
                             value: _selectedListId,
-                            hint: const Text('全部到期词汇', style: TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis),
-                            style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurface),
+                            hint: const Text(
+                              '全部到期词汇',
+                              style: TextStyle(fontSize: 12),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.colorScheme.onSurface,
+                            ),
                             items: [
                               const DropdownMenuItem<int?>(
                                 value: null,
-                                child: Text('全部到期词汇', overflow: TextOverflow.ellipsis),
+                                child: Text(
+                                  '全部到期词汇',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                              ..._wordLists.map((l) => DropdownMenuItem<int?>(
-                                    value: l.id,
-                                    child: Text('${l.name} (${l.wordCount})', overflow: TextOverflow.ellipsis),
-                                  )),
+                              ..._wordLists.map(
+                                (l) => DropdownMenuItem<int?>(
+                                  value: l.id,
+                                  child: Text(
+                                    '${l.name} (${l.wordCount})',
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
                             ],
-                            onChanged: (val) {
-                              setState(() {
-                                _selectedListId = val;
-                                _pendingRatings.clear();
-                              });
-                              _loadData();
-                            },
+                            onChanged: _isSubmitting || pendingCount > 0
+                                ? null
+                                : (val) {
+                                    if (_isSubmitting ||
+                                        _pendingRatings.isNotEmpty) {
+                                      return;
+                                    }
+                                    setState(() => _selectedListId = val);
+                                    _loadData();
+                                  },
                           ),
                         ),
                       ),
@@ -333,49 +319,81 @@ class StudyPageState extends State<StudyPage> {
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : _loadFailed
+                ? Center(
+                    child: IconButton(
+                      tooltip: '读取失败，重新加载',
+                      icon: const Icon(Icons.refresh),
+                      onPressed: () => _loadData(),
+                    ),
+                  )
                 : _dueWords.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.check_circle_outline, size: 52, color: theme.hintColor),
-                            const SizedBox(height: 12),
-                            const Text(
-                              '太棒了！当前无待复习单词',
-                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '可以导入新生词或稍后再来巩固',
-                              style: TextStyle(color: theme.hintColor, fontSize: 12),
-                            ),
-                          ],
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline,
+                          size: 52,
+                          color: theme.hintColor,
                         ),
-                      )
-                    : ListView.separated(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                        itemCount: _dueWords.length,
-                        separatorBuilder: (context, index) => const SizedBox(height: 8),
-                        itemBuilder: (context, index) {
-                          final word = _dueWords[index];
-                          final currentRating = _pendingRatings[word.id];
-                          return _buildStudyWordCard(word, currentRating, theme, index);
-                        },
-                      ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          '太棒了！当前无待复习单词',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '可以导入新生词或稍后再来巩固',
+                          style: TextStyle(
+                            color: theme.hintColor,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    itemCount: _dueWords.length,
+                    separatorBuilder: (context, index) =>
+                        const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final word = _dueWords[index];
+                      final currentRating = _pendingRatings[word.id];
+                      return _buildStudyWordCard(
+                        word,
+                        currentRating,
+                        theme,
+                        index,
+                      );
+                    },
+                  ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildStudyWordCard(Word word, int? pendingRating, ThemeData theme, int index) {
+  Widget _buildStudyWordCard(
+    Word word,
+    int? pendingRating,
+    ThemeData theme,
+    int index,
+  ) {
     final bool isMarked = pendingRating != null;
 
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       // 切换标记状态（未标记 -> 标记为记得；已标记 -> 取消标记移除），并统一触发发音与触觉反馈
-      onTap: () => _onCardTap(word, index, isMarked),
+      onTap: _isSubmitting ? null : () => _onCardTap(word, index, isMarked),
       onLongPress: () => _copyWord(word),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
@@ -384,7 +402,9 @@ class StudyPageState extends State<StudyPage> {
           color: theme.cardTheme.color,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: isMarked ? theme.colorScheme.primary.withValues(alpha: 0.8) : theme.colorScheme.outline,
+            color: isMarked
+                ? theme.colorScheme.primary.withValues(alpha: 0.8)
+                : theme.colorScheme.outline,
             width: isMarked ? 1.5 : 1.0,
           ),
         ),
@@ -409,24 +429,34 @@ class StudyPageState extends State<StudyPage> {
                     runSpacing: 4,
                     children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(4),
                           border: Border.all(color: theme.colorScheme.outline),
                         ),
                         child: Text(
                           word.learningState.displayName,
-                          style: TextStyle(fontSize: 10, color: theme.colorScheme.onSurface),
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: theme.colorScheme.onSurface,
+                          ),
                         ),
                       ),
                       Text(
                         '已学 ${word.reps} 次',
                         style: TextStyle(fontSize: 11, color: theme.hintColor),
                       ),
-                      if (word.wordListName != null && word.wordListName!.isNotEmpty)
+                      if (word.wordListName != null &&
+                          word.wordListName!.isNotEmpty)
                         Text(
                           word.wordListName!,
-                          style: TextStyle(fontSize: 11, color: theme.hintColor),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: theme.hintColor,
+                          ),
                         ),
                     ],
                   ),
@@ -448,159 +478,38 @@ class StudyPageState extends State<StudyPage> {
     );
   }
 
-  /// 绿色勾勾及其上方弹出的【掌握、忘记、记得】小菜单
   Widget _buildRatingActionMenu(Word word, int currentRating, ThemeData theme) {
-    return Theme(
-      data: theme.copyWith(
-        popupMenuTheme: PopupMenuThemeData(
-          color: theme.cardTheme.color,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-            side: BorderSide(color: theme.colorScheme.outline),
-          ),
-        ),
-      ),
-      child: PopupMenuButton<int>(
-        tooltip: '更改状态',
-        // 在绿色勾勾的上方优雅弹出
-        offset: const Offset(0, -145),
-        onSelected: (int selectedRating) {
-          setState(() {
-            _pendingRatings[word.id] = selectedRating;
-          });
-          HapticFeedback.selectionClick();
-        },
-        itemBuilder: (BuildContext context) => <PopupMenuEntry<int>>[
+    const ratings = <int, (IconData, String)>{
+      4: (Icons.verified_outlined, '掌握'),
+      1: (Icons.cancel_outlined, '忘记'),
+      3: (Icons.check_circle_outline, '记得'),
+    };
+    return PopupMenuButton<int>(
+      enabled: !_isSubmitting,
+      tooltip: '更改评分，当前${ratings[currentRating]!.$2}',
+      icon: Icon(ratings[currentRating]!.$1),
+      onSelected: (rating) {
+        if (_isSubmitting || !_pendingRatings.containsKey(word.id)) return;
+        setState(() => _pendingRatings[word.id] = rating);
+        HapticFeedback.selectionClick();
+      },
+      itemBuilder: (context) => [
+        for (final rating in ratings.entries)
           PopupMenuItem<int>(
-            value: 4,
-            height: 40,
-            child: Row(
-              children: [
-                Icon(
-                  Icons.verified_outlined,
-                  size: 18,
-                  color: currentRating == 4 ? theme.colorScheme.primary : theme.colorScheme.onSurface,
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  '掌握',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: currentRating == 4 ? FontWeight.bold : FontWeight.normal,
-                    color: currentRating == 4 ? theme.colorScheme.primary : theme.colorScheme.onSurface,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          PopupMenuItem<int>(
-            value: 1,
-            height: 40,
-            child: Row(
-              children: [
-                Icon(
-                  Icons.close_outlined,
-                  size: 18,
-                  color: currentRating == 1 ? Colors.orange : theme.colorScheme.onSurface,
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  '忘记',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: currentRating == 1 ? FontWeight.bold : FontWeight.normal,
-                    color: currentRating == 1 ? Colors.orange : theme.colorScheme.onSurface,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          PopupMenuItem<int>(
-            value: 3,
-            height: 40,
-            child: Row(
-              children: [
-                Icon(
-                  Icons.check_circle_outline,
-                  size: 18,
-                  color: currentRating == 3 ? Colors.green : theme.colorScheme.onSurface,
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  '记得',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: currentRating == 3 ? FontWeight.bold : FontWeight.normal,
-                    color: currentRating == 3 ? Colors.green : theme.colorScheme.onSurface,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: _getBadgeBackgroundColor(currentRating, theme),
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: _getBadgeBorderColor(currentRating, theme)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _getBadgeIcon(currentRating),
-              const SizedBox(width: 4),
-              Text(
-                _getBadgeText(currentRating),
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  color: _getBadgeTextColor(currentRating, theme),
+            value: rating.key,
+            child: Tooltip(
+              message: rating.value.$2,
+              child: Center(
+                child: Icon(
+                  rating.value.$1,
+                  color: rating.key == currentRating
+                      ? theme.colorScheme.primary
+                      : theme.hintColor,
                 ),
               ),
-              const SizedBox(width: 2),
-              Icon(
-                Icons.arrow_drop_up,
-                size: 14,
-                color: _getBadgeTextColor(currentRating, theme),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+      ],
     );
-  }
-
-  Widget _getBadgeIcon(int rating) {
-    if (rating == 4) {
-      return const Icon(Icons.verified, size: 16, color: Colors.blue);
-    } else if (rating == 1) {
-      return const Icon(Icons.cancel_outlined, size: 16, color: Colors.orange);
-    }
-    return const Icon(Icons.check_circle, size: 16, color: Colors.green);
-  }
-
-  String _getBadgeText(int rating) {
-    if (rating == 4) return '掌握';
-    if (rating == 1) return '忘记';
-    return '记得';
-  }
-
-  Color _getBadgeBackgroundColor(int rating, ThemeData theme) {
-    if (rating == 4) return Colors.blue.withValues(alpha: 0.1);
-    if (rating == 1) return Colors.orange.withValues(alpha: 0.1);
-    return Colors.green.withValues(alpha: 0.12);
-  }
-
-  Color _getBadgeBorderColor(int rating, ThemeData theme) {
-    if (rating == 4) return Colors.blue.withValues(alpha: 0.4);
-    if (rating == 1) return Colors.orange.withValues(alpha: 0.4);
-    return Colors.green.withValues(alpha: 0.4);
-  }
-
-  Color _getBadgeTextColor(int rating, ThemeData theme) {
-    if (rating == 4) return Colors.blue;
-    if (rating == 1) return Colors.orange;
-    return Colors.green;
   }
 }

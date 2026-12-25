@@ -30,6 +30,9 @@ namespace NihongoVocab.Models
 
     public class SyncPayload
     {
+        public string? PairedDeviceId { get; set; }
+        public bool IsFullSnapshot { get; set; }
+        public Dictionary<string, int>? SnapshotCounts { get; set; }
         public List<WordList> WordLists { get; set; } = new();
         public List<Word> Words { get; set; } = new();
         public List<ReviewLog> ReviewLogs { get; set; } = new();
@@ -41,6 +44,7 @@ namespace NihongoVocab.Models
 
     public class SyncResult
     {
+        public bool HasChanges { get; set; }
         public bool Success { get; set; }
         public string Message { get; set; } = string.Empty;
         public int SyncedLists { get; set; }

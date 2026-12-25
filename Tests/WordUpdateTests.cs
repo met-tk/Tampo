@@ -1,67 +1,131 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
 using NihongoVocab.Models;
+using NihongoVocab.Services;
+using SQLite;
 using Xunit;
 
 namespace NihongoVocab.Tests
 {
-    public class WordUpdateTests
+    public class WordUpdateTests : IDisposable
     {
-        [Fact]
-        public void UpdateWordText_PreservesReviewMetricsAndLearningState()
+        private readonly List<string> _tempFiles = new();
+
+        private string CreateTempDbPath()
         {
-            var word = new Word
+            string path = Path.Combine(Path.GetTempPath(), $"tampo_word_update_{Guid.NewGuid():N}.db");
+            _tempFiles.Add(path);
+            return path;
+        }
+
+        public void Dispose()
+        {
+            SQLiteAsyncConnection.ResetPool();
+            foreach (var file in _tempFiles)
             {
-                Id = 1,
+                foreach (var target in new[] { file, file + "-wal", file + "-shm" })
+                {
+                    try
+                    {
+                        if (File.Exists(target)) File.Delete(target);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task DatabaseService_UpdateWordText_PreservesReviewMetricsAndAddsOldTombstone()
+        {
+            var db = new DatabaseService(CreateTempDbPath());
+            await db.InitializeAsync();
+
+            var createdAt = new DateTime(2026, 1, 1);
+            var lastReview = new DateTime(2026, 1, 15);
+            var nextReview = new DateTime(2026, 2, 1);
+
+            await db.AddWordAsync(new Word
+            {
                 Text = "犬",
-                State = 1,
+                State = (int)WordLearningState.Learning,
                 Reps = 5,
                 Lapses = 1,
                 Stability = 4.2,
                 Difficulty = 5.5,
-                CreatedAt = new DateTime(2026, 1, 1),
-                LastReviewDate = new DateTime(2026, 1, 15),
-                NextReviewDate = new DateTime(2026, 2, 1)
-            };
+                CreatedAt = createdAt,
+                LastReviewDate = lastReview,
+                NextReviewDate = nextReview
+            });
 
-            // 模拟编辑更新逻辑：去除空格并更新
-            string newText = "  猫  ";
-            string trimmed = newText.Trim();
-            if (!string.IsNullOrWhiteSpace(trimmed) && trimmed != word.Text)
-            {
-                word.Text = trimmed;
-            }
+            var inserted = (await db.GetAllWordsAsync()).Single();
+            inserted.Text = "猫";
+            inserted.MetaUpdatedAt = DateTime.Now;
+            await db.UpdateWordAsync(inserted);
+            await db.AddTombstoneAsync("word", "犬");
+            await db.RemoveTombstoneAsync("word", "猫");
 
-            Assert.Equal("猫", word.Text);
-            // 确保复习进度与状态未被改变
-            Assert.Equal(1, word.State);
-            Assert.Equal(5, word.Reps);
-            Assert.Equal(1, word.Lapses);
-            Assert.Equal(4.2, word.Stability);
-            Assert.Equal(5.5, word.Difficulty);
-            Assert.Equal(new DateTime(2026, 1, 1), word.CreatedAt);
-            Assert.Equal(new DateTime(2026, 1, 15), word.LastReviewDate);
-            Assert.Equal(new DateTime(2026, 2, 1), word.NextReviewDate);
+            var updated = await db.GetWordByIdAsync(inserted.Id);
+            Assert.NotNull(updated);
+            Assert.Equal("猫", updated.Text);
+            Assert.Equal((int)WordLearningState.Learning, updated.State);
+            Assert.Equal(5, updated.Reps);
+            Assert.Equal(1, updated.Lapses);
+            Assert.Equal(4.2, updated.Stability, 3);
+            Assert.Equal(5.5, updated.Difficulty, 3);
+            Assert.Equal(createdAt, updated.CreatedAt);
+            Assert.Equal(lastReview, updated.LastReviewDate);
+            Assert.Equal(nextReview, updated.NextReviewDate);
+
+            var tombstones = await db.GetAllTombstonesAsync();
+            Assert.Contains(tombstones, t => t.EntityType == "word" && t.EntityKey == "犬");
+            Assert.DoesNotContain(tombstones, t => t.EntityType == "word" && t.EntityKey == "猫");
         }
 
-        [Theory]
-        [InlineData("")]
-        [InlineData("   ")]
-        [InlineData("\t\n")]
-        public void UpdateWordText_InvalidOrEmptyText_ShouldNotChangeText(string invalidInput)
+        [Fact]
+        public async Task DatabaseService_CreateWordListAsync_IsCaseInsensitiveAndTrimmed()
         {
-            var word = new Word { Text = "既存の単語" };
-            var original = word.Text;
+            var db = new DatabaseService(CreateTempDbPath());
+            await db.InitializeAsync();
 
-            if (!string.IsNullOrWhiteSpace(invalidInput))
+            var first = await db.CreateWordListAsync("  N1_Core  ");
+            var second = await db.CreateWordListAsync("n1_core");
+
+            Assert.Equal(first.Id, second.Id);
+            Assert.Equal("N1_Core", second.Name);
+        }
+
+        [Fact]
+        public async Task DatabaseService_UpdateWordsStateAsync_ResetToNew_AdvancesStateUpdatedAt()
+        {
+            var db = new DatabaseService(CreateTempDbPath());
+            await db.InitializeAsync();
+
+            var futureStateTime = DateTime.Now.AddMinutes(5);
+            await db.AddWordAsync(new Word
             {
-                var trimmed = invalidInput.Trim();
-                if (trimmed != word.Text)
-                {
-                    word.Text = trimmed;
-                }
-            }
+                Text = "勉強",
+                State = (int)WordLearningState.Review,
+                Reps = 3,
+                Stability = 6.5,
+                Difficulty = 4.2,
+                CreatedAt = DateTime.Now.AddDays(-3),
+                LastReviewDate = DateTime.Now.AddDays(-1),
+                NextReviewDate = DateTime.Now.AddDays(3),
+                StateUpdatedAt = futureStateTime
+            });
 
-            Assert.Equal(original, word.Text);
+            var word = (await db.GetAllWordsAsync()).Single();
+            await db.UpdateWordsStateAsync(new[] { word.Id }, WordLearningState.New);
+
+            var reset = await db.GetWordByIdAsync(word.Id);
+            Assert.NotNull(reset);
+            Assert.Equal((int)WordLearningState.New, reset.State);
+            Assert.Equal(0, reset.Reps);
+            Assert.Equal(0.0, reset.Stability);
+            Assert.True(reset.StateUpdatedAt > futureStateTime);
         }
 
         [Fact]

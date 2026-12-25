@@ -12,7 +12,23 @@ namespace NihongoVocab.ViewModels
     public partial class StudyViewModel : ObservableObject
     {
         private readonly DatabaseService _databaseService;
-        private readonly HashSet<int> _sessionReviewedIds = new();
+        private readonly HashSet<int> _submitting = new();
+        private readonly Action? _onReviewCommitted;
+        private int _loadVersion;
+
+        [ObservableProperty]
+        private bool _hasReadError;
+
+        [ObservableProperty]
+        private bool _hasWriteError;
+
+        [ObservableProperty]
+        private bool _isLibraryEmpty;
+
+        [ObservableProperty]
+        private bool _hasNoDueWords;
+
+        public bool IsSubmitting => _submitting.Count > 0;
 
         [ObservableProperty]
         private int _completedCount = 0;
@@ -45,149 +61,76 @@ namespace NihongoVocab.ViewModels
             _ = LoadSessionAsync(value?.Id);
         }
 
-        public StudyViewModel(DatabaseService databaseService)
+        public StudyViewModel(DatabaseService databaseService, Action? onReviewCommitted = null)
         {
             _databaseService = databaseService;
-            SelectedList = _allDueWordsOption;
-
-            LocalizationService.Instance.LanguageChanged += (s, e) =>
-            {
-                _allDueWordsOption.Name = LocalizationService.Instance.GetString("AllDueWordsOption", "全部到期词汇");
-                OnPropertyChanged(string.Empty);
-            };
-
-            DatabaseService.DataChanged += OnDatabaseDataChanged;
+            _onReviewCommitted = onReviewCommitted;
+            _selectedList = _allDueWordsOption;
+            AvailableLists.Add(_allDueWordsOption);
         }
 
-        private bool _isInternalReviewUpdate;
-
-        private void OnDatabaseDataChanged()
+        public void RefreshLanguage()
         {
-            if (_isInternalReviewUpdate) return;
-            var dispatcher = App.UIThreadDispatcher ?? App.MainWindowInstance?.DispatcherQueue;
-            if (dispatcher != null)
-            {
-                dispatcher.TryEnqueue(async () =>
-                {
-                    await EnsureAvailableListsAsync();
-                    // 实时智能同步待学队列（无缝追加新导入词汇，同步更新卡片数与完成状态）
-                    await SyncSessionQueueAsync();
-                });
-            }
+            _allDueWordsOption.Name = LocalizationService.Instance.GetString("AllDueWordsOption", "全部到期词汇");
+            OnPropertyChanged(string.Empty);
         }
 
-        public async Task EnsureAvailableListsAsync()
-        {
-            try
-            {
-                var lists = await _databaseService.GetAllWordListsAsync();
-                var allLists = new List<WordList> { _allDueWordsOption };
-                allLists.AddRange(lists);
-
-                var currentIds = AvailableLists.Select(l => l.Id).ToHashSet();
-                var newIds = allLists.Select(l => l.Id).ToHashSet();
-
-                if (!currentIds.SetEquals(newIds))
-                {
-                    _isUpdatingLists = true;
-                    try
-                    {
-                        var prevSelectedId = SelectedList?.Id ?? -1;
-                        AvailableLists.Clear();
-                        foreach (var l in allLists)
-                        {
-                            AvailableLists.Add(l);
-                        }
-
-                        SelectedList = AvailableLists.FirstOrDefault(l => l.Id == prevSelectedId) ?? _allDueWordsOption;
-                    }
-                    finally
-                    {
-                        _isUpdatingLists = false;
-                    }
-                }
-                else if (SelectedList == null)
-                {
-                    SelectedList = _allDueWordsOption;
-                }
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "StudyViewModel.EnsureAvailableListsAsync");
-            }
-        }
-
-        public async Task SyncSessionQueueAsync()
-        {
-            if (_isLoadingSession) return;
-            try
-            {
-                int? targetId = (SelectedList?.Id != -1) ? SelectedList?.Id : null;
-                var latestWords = await _databaseService.GetStudyQueueAsync(targetId);
-                var latestDict = latestWords.ToDictionary(w => w.Id);
-
-                // 1. 移除非过渡态且已不在待学队列中的卡片（或本轮会话已完成的卡片，防止跨午夜 00:00 时回流）
-                for (int i = Cards.Count - 1; i >= 0; i--)
-                {
-                    var card = Cards[i];
-                    if (card.State == CardInteractionState.Normal &&
-                        (!latestDict.ContainsKey(card.Word.Id) || _sessionReviewedIds.Contains(card.Word.Id)))
-                    {
-                        Cards.RemoveAt(i);
-                    }
-                }
-
-                // 2. 将最新待学词中尚未进入 Cards 队列且本轮会话尚未打卡的新词实时追加进队列
-                var existingCardWordIds = Cards.Select(c => c.Word.Id).ToHashSet();
-                foreach (var w in latestWords)
-                {
-                    if (!existingCardWordIds.Contains(w.Id) && !_sessionReviewedIds.Contains(w.Id))
-                    {
-                        Cards.Add(new StudyCardItem(w));
-                    }
-                }
-
-                // 3. 动态更新完成状态（绝不清空当前会话已累计的 CompletedCount 与 LapsedCount）
-                IsSessionFinished = Cards.Count == 0;
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.LogException(ex, "StudyViewModel.SyncSessionQueueAsync");
-            }
-        }
-
-        private bool _isLoadingSession = false;
+        public Task SyncSessionQueueAsync() => LoadSessionAsync(SelectedList?.Id);
 
         public async Task LoadSessionAsync(int? listId = null)
         {
-            if (_isLoadingSession) return;
-            _isLoadingSession = true;
-
+            int version = ++_loadVersion;
+            int? scope = listId ?? SelectedList?.Id;
+            if (scope == -1) scope = null;
             try
             {
-                await EnsureAvailableListsAsync();
+                var session = await _databaseService.GetStudySessionAsync(scope, fallbackToAll: true);
+                if (version != _loadVersion) return;
 
-                int? targetId = (listId.HasValue && listId.Value != -1) ? listId.Value : (SelectedList?.Id != -1 ? SelectedList?.Id : null);
-                var words = await _databaseService.GetStudyQueueAsync(targetId);
-
-                _sessionReviewedIds.Clear();
-                Cards.Clear();
-                foreach (var w in words)
+                _isUpdatingLists = true;
+                try
                 {
-                    Cards.Add(new StudyCardItem(w));
+                    var options = new[] { _allDueWordsOption }.Concat(session.Lists).ToList();
+                    if (!AvailableLists.Select(l => (l.Id, l.Name)).SequenceEqual(options.Select(l => (l.Id, l.Name))))
+                    {
+                        AvailableLists.Clear();
+                        foreach (var list in options) AvailableLists.Add(list);
+                    }
+                    SelectedList = AvailableLists.FirstOrDefault(l => l.Id == scope) ?? _allDueWordsOption;
+                }
+                finally
+                {
+                    _isUpdatingLists = false;
                 }
 
-                CompletedCount = 0;
-                LapsedCount = 0;
-                IsSessionFinished = Cards.Count == 0;
+                var due = session.Queue.ToDictionary(w => w.Id);
+                for (int i = Cards.Count - 1; i >= 0; i--)
+                {
+                    var card = Cards[i];
+                    if (!due.Remove(card.Word.Id, out var fresh))
+                        Cards.RemoveAt(i);
+                    else if (card.Word.Text != fresh.Text || card.Word.WordListId != fresh.WordListId ||
+                             card.Word.StateUpdatedAt != fresh.StateUpdatedAt || card.Word.MetaUpdatedAt != fresh.MetaUpdatedAt ||
+                             card.Word.Reps != fresh.Reps)
+                        Cards[i] = new StudyCardItem(fresh);
+                }
+                foreach (var word in session.Queue)
+                    if (due.ContainsKey(word.Id)) Cards.Add(new StudyCardItem(word));
+
+                CompletedCount = session.Remembered;
+                LapsedCount = session.Forgotten;
+                HasReadError = false;
+                IsLibraryEmpty = session.Empty;
+                IsSessionFinished = Cards.Count == 0 && CompletedCount + LapsedCount > 0;
+                HasNoDueWords = Cards.Count == 0 && !IsLibraryEmpty && !IsSessionFinished;
+                if (Cards.Count == 0) HasWriteError = false;
             }
             catch (Exception ex)
             {
+                if (version != _loadVersion) return;
+                HasReadError = true;
+                IsSessionFinished = IsLibraryEmpty = HasNoDueWords = false;
                 CrashLogger.LogException(ex, "StudyViewModel.LoadSessionAsync");
-            }
-            finally
-            {
-                _isLoadingSession = false;
             }
         }
 
@@ -196,12 +139,13 @@ namespace NihongoVocab.ViewModels
         /// </summary>
         public async Task OnCardLeftClickAsync(StudyCardItem card)
         {
+            if (HasReadError || _submitting.Contains(card.Word.Id) || !Cards.Contains(card)) return;
             try
             {
                 if (card.State == CardInteractionState.PendingRemember)
                 {
                     // 第二次左键：确认记得！
-                    await ConfirmRememberAsync(card);
+                    await CommitAsync(card, 3);
                 }
                 else if (card.State == CardInteractionState.PendingForget)
                 {
@@ -226,12 +170,13 @@ namespace NihongoVocab.ViewModels
         /// </summary>
         public async Task OnCardRightClickAsync(StudyCardItem card)
         {
+            if (HasReadError || _submitting.Contains(card.Word.Id) || !Cards.Contains(card)) return;
             try
             {
                 if (card.State == CardInteractionState.PendingForget)
                 {
                     // 第二次右键：确认遗忘并重学！
-                    await ConfirmForgetAsync(card);
+                    await CommitAsync(card, 1);
                 }
                 else if (card.State == CardInteractionState.PendingRemember)
                 {
@@ -251,36 +196,31 @@ namespace NihongoVocab.ViewModels
             }
         }
 
-        private async Task ConfirmRememberAsync(StudyCardItem card)
+        private async Task CommitAsync(StudyCardItem card, int rating)
         {
-            _sessionReviewedIds.Add(card.Word.Id);
-            CompletedCount++;
-            Cards.Remove(card);
-            if (Cards.Count == 0)
+            int id = card.Word.Id;
+            if (!_submitting.Add(id)) return;
+            bool saved;
+            try
             {
-                IsSessionFinished = true;
+                int? scope = SelectedList?.Id == -1 ? null : SelectedList?.Id;
+                saved = await _databaseService.ReviewDueWordAsync(id, rating, DateTime.Now, scope);
+                HasWriteError = false;
             }
-
-            // 触发 FSRS 算法计算新的稳定性与间隔 (Rating 3 = Good)
-            try { _isInternalReviewUpdate = true; await _databaseService.UpdateWordFSRSAsync(card.Word, 3, DateTime.Now); } finally { _isInternalReviewUpdate = false; }
-            SoundService.Instance.PlayStudyMarkSound();
-        }
-
-        private async Task ConfirmForgetAsync(StudyCardItem card)
-        {
-            _sessionReviewedIds.Add(card.Word.Id);
-            LapsedCount++;
-            card.ResetState();
-            // 确认遗忘后完成今日该卡片的复习处理（记为遗忘进入学习中，下次排期至明天），绝不再塞回队尾死循环
-            Cards.Remove(card);
-            if (Cards.Count == 0)
+            catch (Exception ex)
             {
-                IsSessionFinished = true;
+                card.ResetState();
+                HasWriteError = true;
+                CrashLogger.LogException(ex, "StudyViewModel.CommitAsync");
+                return;
             }
-
-            // 触发 FSRS 算法计算遗忘更新 (Rating 1 = Again)
-            try { _isInternalReviewUpdate = true; await _databaseService.UpdateWordFSRSAsync(card.Word, 1, DateTime.Now); } finally { _isInternalReviewUpdate = false; }
-            SoundService.Instance.PlayStudyMarkSound();
+            finally
+            {
+                _submitting.Remove(id);
+            }
+            // 包括其他设备已经打过卡或已移出范围的情况，一律以持久化结果为准。
+            await SyncSessionQueueAsync();
+            if (saved) _onReviewCommitted?.Invoke();
         }
 
         public void ResetOtherPending(StudyCardItem? activeCard = null)

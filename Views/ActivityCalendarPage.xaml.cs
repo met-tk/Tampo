@@ -34,11 +34,16 @@ namespace NihongoVocab.Views
             YearRepeater.PointerPressed += YearRepeater_PointerPressed;
             BackToYearViewButton.Click += BackToYearView_Click;
 
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
             this.Loaded += (s, e) =>
             {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
                 UpdateLocalizedStrings();
                 ViewModel.RefreshThemeBrushes();
+            };
+            this.Unloaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
             };
             this.ActualThemeChanged += (s, e) =>
             {
@@ -182,6 +187,9 @@ namespace NihongoVocab.Views
 
         private void YearRepeater_PointerPressed(object sender, PointerRoutedEventArgs e)
         {
+            var props = e.GetCurrentPoint(sender as UIElement).Properties;
+            if (!props.IsLeftButtonPressed) return;
+
             var ym = (e.OriginalSource as FrameworkElement)?.DataContext as YearMonthItem 
                      ?? (e.OriginalSource as FrameworkElement)?.Tag as YearMonthItem;
             if (ym != null)
@@ -239,6 +247,7 @@ namespace NihongoVocab.Views
                 if (ViewModel.CurrentViewMode == "Month")
                 {
                     ViewModel.SetViewMode("Year");
+                    UserPreferenceService.Instance.Set("Calendar_ViewMode", "Year");
                     UpdateViewModeUI();
                 }
             }
@@ -248,6 +257,7 @@ namespace NihongoVocab.Views
                 if (ViewModel.CurrentViewMode == "Year")
                 {
                     ViewModel.SetViewMode("Month");
+                    UserPreferenceService.Instance.Set("Calendar_ViewMode", "Month");
                     UpdateViewModeUI();
                 }
             }
@@ -432,6 +442,7 @@ namespace NihongoVocab.Views
                                 else if (pt.Properties.IsMiddleButtonPressed)
                                 {
                                     args.Handled = true;
+                                    if (MiddleClickLookupService.TryOpen(rev.WordText)) return;
                                     ClipboardHelper.CopyText(rev.WordText);
                                 }
                             };
@@ -510,6 +521,7 @@ namespace NihongoVocab.Views
                                 else if (pt.Properties.IsMiddleButtonPressed)
                                 {
                                     args.Handled = true;
+                                    if (MiddleClickLookupService.TryOpen(w.Text)) return;
                                     ClipboardHelper.CopyText(w.Text);
                                 }
                             };

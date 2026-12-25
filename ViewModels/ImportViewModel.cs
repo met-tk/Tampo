@@ -98,8 +98,14 @@ namespace NihongoVocab.ViewModels
         /// </summary>
         private void TriggerThrottleCleansing()
         {
-            _throttleCts?.Cancel();
+            var oldCts = _throttleCts;
             _throttleCts = new CancellationTokenSource();
+            try
+            {
+                oldCts?.Cancel();
+                oldCts?.Dispose();
+            }
+            catch { }
             var token = _throttleCts.Token;
 
             Task.Run(async () =>
@@ -115,6 +121,7 @@ namespace NihongoVocab.ViewModels
                     {
                         App.MainWindowInstance?.DispatcherQueue.TryEnqueue(() =>
                         {
+                            if (token.IsCancellationRequested) return;
                             CleanedWords.Clear();
                             ExtractedCount = 0;
                         });

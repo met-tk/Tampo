@@ -195,215 +195,22 @@ namespace NihongoVocab.ViewModels
 
         partial void OnIsFlatLevelModeChanged(bool value)
         {
-            _ = _databaseService.SetPreferenceAsync("WordList_IsFlatLevelMode", value.ToString());
+            UserPreferenceService.Instance.SetBool("WordLists_IsFlatLevelMode", value);
             BuildHierarchyTree(AllWords.Where(w => !w.IsInList));
         }
 
         public void BuildHierarchyTree(IEnumerable<Word> unlistedWords)
         {
             DateTreeNodes.Clear();
-            var calendar = CultureInfo.CurrentCulture.Calendar;
-            var wordList = unlistedWords.ToList();
-            var loc = LocalizationService.Instance;
-            if (wordList.Count == 0) return;
-
-            // 1. 单层扁平模式：只显示该时间层级下的对象，不进行向下嵌套折叠
-            if (IsFlatLevelMode)
+            var nodes = DateHierarchyBuilder.Build(
+                unlistedWords,
+                SelectedDimension,
+                IsFlatLevelMode,
+                includeWeekSublevels: true,
+                expandRootNodes: false);
+            foreach (var node in nodes)
             {
-                if (SelectedDimension == "Year")
-                {
-                    var yg = wordList.GroupBy(w => w.CreatedAt.Year).OrderByDescending(g => g.Key);
-                    foreach (var g in yg)
-                    {
-                        var node = new DateHierarchyNode { Title = string.Format(loc.GetString("DateTreeNodeYearFormat", "{0} 年 ({1} 词)"), g.Key, g.Count()) };
-                        node.WordIds.AddRange(g.Select(w => w.Id));
-                        DateTreeNodes.Add(node);
-                    }
-                }
-                else if (SelectedDimension == "Quarter")
-                {
-                    var qg = wordList.GroupBy(w => new { Year = w.CreatedAt.Year, Quarter = (w.CreatedAt.Month - 1) / 3 + 1 })
-                                     .OrderByDescending(g => g.Key.Year).ThenByDescending(g => g.Key.Quarter);
-                    foreach (var g in qg)
-                    {
-                        var node = new DateHierarchyNode { Title = string.Format(loc.GetString("DateTreeNodeQuarterFormat", "{0} 年第 {1} 季度 ({2} 词)"), g.Key.Year, g.Key.Quarter, g.Count()) };
-                        node.WordIds.AddRange(g.Select(w => w.Id));
-                        DateTreeNodes.Add(node);
-                    }
-                }
-                else if (SelectedDimension == "Month")
-                {
-                    var mg = wordList.GroupBy(w => new { Year = w.CreatedAt.Year, Month = w.CreatedAt.Month })
-                                     .OrderByDescending(g => g.Key.Year).ThenByDescending(g => g.Key.Month);
-                    foreach (var g in mg)
-                    {
-                        var node = new DateHierarchyNode { Title = string.Format(loc.GetString("DateTreeNodeMonthFormat", "{0} 年 {1:D2} 月 ({2} 词)"), g.Key.Year, g.Key.Month, g.Count()) };
-                        node.WordIds.AddRange(g.Select(w => w.Id));
-                        DateTreeNodes.Add(node);
-                    }
-                }
-                else if (SelectedDimension == "Week")
-                {
-                    var wg = wordList.GroupBy(w => new { Year = w.CreatedAt.Year, Week = calendar.GetWeekOfYear(w.CreatedAt, CalendarWeekRule.FirstDay, DayOfWeek.Monday) })
-                                     .OrderByDescending(g => g.Key.Year).ThenByDescending(g => g.Key.Week);
-                    foreach (var g in wg)
-                    {
-                        var node = new DateHierarchyNode { Title = string.Format(loc.GetString("DateTreeNodeWeekFormat", "{0} 年第 {1} 周 ({2} 词)"), g.Key.Year, g.Key.Week, g.Count()) };
-                        node.WordIds.AddRange(g.Select(w => w.Id));
-                        DateTreeNodes.Add(node);
-                    }
-                }
-                else if (SelectedDimension == "Day")
-                {
-                    var dg = wordList.GroupBy(w => w.CreatedAt.Date).OrderByDescending(g => g.Key);
-                    foreach (var g in dg)
-                    {
-                        var node = new DateHierarchyNode { Title = string.Format(loc.GetString("DateTreeNodeDayFormat", "{0:yyyy-MM-dd} ({1} 词)"), g.Key, g.Count()) };
-                        node.WordIds.AddRange(g.Select(w => w.Id));
-                        DateTreeNodes.Add(node);
-                    }
-                }
-                TreeRebuilt?.Invoke();
-                return;
-            }
-
-            // 2. 传统层级折叠树
-            var yearGroups = wordList.GroupBy(w => w.CreatedAt.Year).OrderByDescending(g => g.Key);
-
-            foreach (var yg in yearGroups)
-            {
-                var yearNode = new DateHierarchyNode
-                {
-                    Title = string.Format(loc.GetString("DateTreeNodeYearFormat", "{0} 年 ({1} 词)"), yg.Key, yg.Count())
-                };
-                yearNode.WordIds.AddRange(yg.Select(w => w.Id));
-
-                if (SelectedDimension == "Year")
-                {
-                    DateTreeNodes.Add(yearNode);
-                    continue;
-                }
-
-                if (SelectedDimension == "Quarter")
-                {
-                    // 季度分组 (Q1: 1~3月, Q2: 4~6月, Q3: 7~9月, Q4: 10~12月)
-                    var quarterGroups = yg
-                        .GroupBy(w => (w.CreatedAt.Month - 1) / 3 + 1)
-                        .OrderByDescending(g => g.Key);
-
-                    foreach (var qg in quarterGroups)
-                    {
-                        var quarterNode = new DateHierarchyNode
-                        {
-                            Title = string.Format(loc.GetString("DateTreeNodeQuarterSubFormat", "第 {0} 季度 ({1} 词)"), qg.Key, qg.Count()),
-                            Parent = yearNode
-                        };
-                        quarterNode.WordIds.AddRange(qg.Select(w => w.Id));
-
-                        var monthGroups = qg.GroupBy(w => w.CreatedAt.Month).OrderByDescending(g => g.Key);
-                        foreach (var mg in monthGroups)
-                        {
-                            var monthNode = new DateHierarchyNode
-                            {
-                                Title = string.Format(loc.GetString("DateTreeNodeMonthSubFormat", "{0} 月 ({1} 词)"), mg.Key, mg.Count()),
-                                Parent = quarterNode
-                            };
-                            monthNode.WordIds.AddRange(mg.Select(w => w.Id));
-                            quarterNode.Children.Add(monthNode);
-                        }
-
-                        yearNode.Children.Add(quarterNode);
-                    }
-                }
-                else if (SelectedDimension == "Week")
-                {
-                    var weekGroups = yg
-                        .GroupBy(w => calendar.GetWeekOfYear(w.CreatedAt, CalendarWeekRule.FirstDay, DayOfWeek.Monday))
-                        .OrderByDescending(g => g.Key);
-
-                    foreach (var wg in weekGroups)
-                    {
-                        var weekNode = new DateHierarchyNode
-                        {
-                            Title = string.Format(loc.GetString("DateTreeNodeWeekSubFormat", "第 {0} 周 ({1} 词)"), wg.Key, wg.Count()),
-                            Parent = yearNode
-                        };
-                        weekNode.WordIds.AddRange(wg.Select(w => w.Id));
-
-                        var dayGroups = wg.GroupBy(w => w.CreatedAt.Date).OrderByDescending(g => g.Key);
-                        foreach (var dg in dayGroups)
-                        {
-                            var dayNode = new DateHierarchyNode
-                            {
-                                Title = string.Format(loc.GetString("DateTreeNodeDayFormat", "{0:yyyy-MM-dd} ({1} 词)"), dg.Key, dg.Count()),
-                                Parent = weekNode
-                            };
-                            dayNode.WordIds.AddRange(dg.Select(w => w.Id));
-                            weekNode.Children.Add(dayNode);
-                        }
-
-                        yearNode.Children.Add(weekNode);
-                    }
-                }
-                else if (SelectedDimension == "Day")
-                {
-                    var dayGroups = yg.GroupBy(w => w.CreatedAt.Date).OrderByDescending(g => g.Key);
-                    foreach (var dg in dayGroups)
-                    {
-                        var dayNode = new DateHierarchyNode
-                        {
-                            Title = string.Format(loc.GetString("DateTreeNodeDayFormat", "{0:yyyy-MM-dd} ({1} 词)"), dg.Key, dg.Count()),
-                            Parent = yearNode
-                        };
-                        dayNode.WordIds.AddRange(dg.Select(w => w.Id));
-                        yearNode.Children.Add(dayNode);
-                    }
-                }
-                else // Default: Month
-                {
-                    var monthGroups = yg.GroupBy(w => w.CreatedAt.Month).OrderByDescending(g => g.Key);
-                    foreach (var mg in monthGroups)
-                    {
-                        var monthNode = new DateHierarchyNode
-                        {
-                            Title = string.Format(loc.GetString("DateTreeNodeMonthSubFormat", "{0} 月 ({1} 词)"), mg.Key, mg.Count()),
-                            Parent = yearNode
-                        };
-                        monthNode.WordIds.AddRange(mg.Select(w => w.Id));
-
-                        var weekGroups = mg
-                            .GroupBy(w => calendar.GetWeekOfYear(w.CreatedAt, CalendarWeekRule.FirstDay, DayOfWeek.Monday))
-                            .OrderByDescending(g => g.Key);
-
-                        foreach (var wg in weekGroups)
-                        {
-                            var weekNode = new DateHierarchyNode
-                            {
-                                Title = string.Format(loc.GetString("DateTreeNodeWeekSubFormat", "第 {0} 周 ({1} 词)"), wg.Key, wg.Count()),
-                                Parent = monthNode
-                            };
-                            weekNode.WordIds.AddRange(wg.Select(w => w.Id));
-
-                            var dayGroups = wg.GroupBy(w => w.CreatedAt.Date).OrderByDescending(g => g.Key);
-                            foreach (var dg in dayGroups)
-                            {
-                                var dayNode = new DateHierarchyNode
-                                {
-                                    Title = string.Format(loc.GetString("DateTreeNodeDayFormat", "{0:yyyy-MM-dd} ({1} 词)"), dg.Key, dg.Count()),
-                                    Parent = weekNode
-                                };
-                                dayNode.WordIds.AddRange(dg.Select(w => w.Id));
-                                weekNode.Children.Add(dayNode);
-                            }
-
-                            monthNode.Children.Add(weekNode);
-                        }
-
-                        yearNode.Children.Add(monthNode);
-                    }
-                }
-
-                DateTreeNodes.Add(yearNode);
+                DateTreeNodes.Add(node);
             }
             TreeRebuilt?.Invoke();
         }

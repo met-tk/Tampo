@@ -2,20 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:sqflite/sqflite.dart';
+
+import 'sync_snapshot.dart';
 import '../models/word_models.dart';
 import 'db_service.dart';
 import 'event_service.dart';
 import 'fsrs_engine.dart';
 
-enum SyncStatus {
-  idle,
-  discovering,
-  syncing,
-  success,
-  error,
-}
+enum SyncStatus { idle, discovering, syncing, success, error }
 
 class SyncLogItem {
   final DateTime timestamp;
@@ -34,10 +32,17 @@ class SyncLogItem {
 
 class SyncService {
   static final SyncService instance = SyncService._internal();
-  SyncService._internal();
+  SyncService._internal() : _httpClient = http.Client();
+
+  @visibleForTesting
+  SyncService.forTesting(this._httpClient, {String? token, String? host}) {
+    _pairedToken = token;
+    pairedHostNotifier.value = host;
+    isPairedNotifier.value = token != null;
+  }
 
   final DatabaseService _db = DatabaseService.instance;
-  final http.Client _httpClient = http.Client();
+  final http.Client _httpClient;
 
   final ValueNotifier<SyncStatus> statusNotifier = ValueNotifier(SyncStatus.idle);
   final ValueNotifier<bool> isPairedNotifier = ValueNotifier(false);
@@ -51,9 +56,14 @@ class SyncService {
 
   String? _pairedToken;
   Timer? _debounceTimer;
+  String? _debouncedReason;
+  int _pairGeneration = 0;
   StreamSubscription<String>? _dataEventSub;
   bool _initialized = false;
   bool _isPerformingSync = false;
+  bool _pendingAutoSync = false;
+  bool _pendingAutoSyncForceFull = false;
+  String? _pendingAutoSyncReason;
 
   // 双端时钟偏差 (Server UTC - Client UTC in ms)
   int _clockSkewMs = 0;
@@ -63,8 +73,76 @@ class SyncService {
   StreamSubscription? _sseSub;
   Timer? _sseReconnectTimer;
   int _sseRetryBackoffSec = 2;
+  int _sseGeneration = 0;
 
-  /// 初始化服务并加载已持久化的绑定状态与配置
+  @visibleForTesting
+  static bool shouldTriggerAuthoritativeSync(String? storedEpoch, String? incomingEpoch) {
+    if (storedEpoch == null || storedEpoch.trim().isEmpty) return false;
+    if (incomingEpoch == null || incomingEpoch.trim().isEmpty) return false;
+    return storedEpoch.trim() != incomingEpoch.trim();
+  }
+
+  @visibleForTesting
+  static int computeClockAdjustedSinceMs(DateTime lastSync, int clockSkewMs, {int safetyBufferMs = 10000}) {
+    final adjusted = lastSync.toUtc().millisecondsSinceEpoch + clockSkewMs - safetyBufferMs;
+    return adjusted > 0 ? adjusted : 0;
+  }
+
+  @visibleForTesting
+  static bool isIncomingExplicitResetToNew({
+    required int incomingState,
+    required int incomingReps,
+    required bool localHasProgress,
+    required DateTime incomingCreatedAt,
+    required DateTime incomingStateUpdatedAt,
+    required DateTime localStateUpdatedAt,
+    required int clockSkewMs,
+  }) {
+    if (incomingState != WordLearningState.newWord.value || incomingReps != 0 || !localHasProgress) {
+      return false;
+    }
+    final inStateOwnUtc = incomingStateUpdatedAt.toUtc();
+    final inCreatedOwnUtc = incomingCreatedAt.toUtc();
+    if (!inStateOwnUtc.isAfter(inCreatedOwnUtc.add(const Duration(seconds: 2)))) {
+      return false;
+    }
+    final inStateAlignedUtc = inStateOwnUtc.subtract(Duration(milliseconds: clockSkewMs));
+    return inStateAlignedUtc.isAfter(localStateUpdatedAt.toUtc().add(const Duration(seconds: 1)));
+  }
+
+  static Future<void> _writeSetting(Transaction txn, String key, String value) async {
+    await txn.insert('app_settings', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> _replacePairing(String? token, String? host) async {
+    final db = await _db.database;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'app_settings',
+        where: "key IN ('paired_token','paired_host','sync_epoch','last_sync_time','last_upload_time')",
+      );
+      if (token != null && host != null) {
+        await _writeSetting(txn, 'paired_token', token);
+        await _writeSetting(txn, 'paired_host', host);
+      } else {
+        await txn.delete('app_settings', where: "key = 'paired_pc_name'");
+      }
+    });
+    _pairGeneration++;
+    _debounceTimer?.cancel();
+    _debouncedReason = null;
+    _pendingAutoSync = false;
+    _pendingAutoSyncReason = null;
+    _pendingAutoSyncForceFull = false;
+    _disconnectSse(keepTimer: false);
+    _pairedToken = token;
+    _clockSkewMs = 0;
+    lastSyncTimeNotifier.value = null;
+    pairedHostNotifier.value = host;
+    if (token == null) pairedPcNameNotifier.value = null;
+    isPairedNotifier.value = token != null;
+  }
+
   Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
@@ -73,6 +151,18 @@ class SyncService {
     final host = await _db.getSetting('paired_host');
     final pcName = await _db.getSetting('paired_pc_name');
     final autoSync = await _db.getBoolSetting('auto_sync_enabled', defaultValue: true);
+    final lastSyncRaw = await _db.getSetting('last_sync_time');
+    if (lastSyncRaw != null && lastSyncRaw.trim().isNotEmpty && lastSyncRaw.trim() != '0') {
+      final parsedMs = int.tryParse(lastSyncRaw.trim());
+      if (parsedMs != null && parsedMs > 0) {
+        lastSyncTimeNotifier.value = DateTime.fromMillisecondsSinceEpoch(parsedMs);
+      } else {
+        final parsedDt = DateTime.tryParse(lastSyncRaw.trim())?.toLocal();
+        if (parsedDt != null) {
+          lastSyncTimeNotifier.value = parsedDt;
+        }
+      }
+    }
 
     pairedHostNotifier.value = host;
     pairedPcNameNotifier.value = pcName;
@@ -90,9 +180,7 @@ class SyncService {
     };
 
     _dataEventSub = DataEventService.instance.onDataChanged.listen((reason) {
-      if (autoPushAllowedReasons.contains(reason) &&
-          isAutoSyncEnabledNotifier.value &&
-          isPairedNotifier.value) {
+      if (autoPushAllowedReasons.contains(reason) && isAutoSyncEnabledNotifier.value && isPairedNotifier.value) {
         triggerAutoSyncDebounced(reason);
       }
     });
@@ -136,10 +224,14 @@ class SyncService {
   }
 
   /// 局域网自发现电脑端 TampoSyncService (支持全网卡 UDP 广播 + 子网定向广播 + 历史主机 HTTP Ping 竞速)
-  Future<Map<String, dynamic>?> discoverHost({Duration timeout = const Duration(milliseconds: 3500)}) async {
-    statusNotifier.value = SyncStatus.discovering;
+  Future<Map<String, dynamic>?> discoverHost({
+    Duration timeout = const Duration(milliseconds: 3500),
+    bool updateStatus = true,
+  }) async {
+    if (updateStatus) statusNotifier.value = SyncStatus.discovering;
     addLog('正在局域网全网段探测电脑端同步服务...');
     RawDatagramSocket? socket;
+    final List<Timer> timers = [];
     try {
       final completer = Completer<Map<String, dynamic>?>();
 
@@ -147,29 +239,31 @@ class SyncService {
       final candidateHost = pairedHostNotifier.value ?? await _db.getSetting('paired_host');
       if (candidateHost != null && candidateHost.trim().isNotEmpty) {
         final candidateUrl = formatServerUrl(candidateHost.trim());
-        _httpClient.get(Uri.parse('$candidateUrl/api/ping')).timeout(const Duration(milliseconds: 1000)).then((res) {
-          if (res.statusCode == 200 && !completer.isCompleted) {
-            try {
-              final pingData = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-              final name = (pingData['device'] ?? pingData['name'] ?? 'PC-HOST').toString();
-              final hostParts = candidateUrl.replaceFirst(RegExp(r'^https?:\/\/'), '');
-              final info = {
-                'ip': hostParts.split(':').first,
-                'port': 52080,
-                'host': hostParts,
-                'name': name,
-                'version': (pingData['version'] ?? '1.5.2').toString(),
-              };
-              completer.complete(info);
-            } catch (_) {}
-          }
-        }).catchError((_) {});
+        _httpClient
+            .get(Uri.parse('$candidateUrl/api/ping'))
+            .timeout(const Duration(milliseconds: 1000))
+            .then((res) {
+              if (res.statusCode == 200 && !completer.isCompleted) {
+                try {
+                  final pingData = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+                  final name = (pingData['device'] ?? pingData['name'] ?? 'PC-HOST').toString();
+                  final hostParts = candidateUrl.replaceFirst(RegExp(r'^https?:\/\/'), '');
+                  final info = {
+                    'ip': hostParts.split(':').first,
+                    'port': 52080,
+                    'host': hostParts,
+                    'name': name,
+                    'version': (pingData['version'] ?? '1.5.4').toString(),
+                  };
+                  completer.complete(info);
+                } catch (_) {}
+              }
+            })
+            .catchError((_) {});
       }
 
       // 2. 收集局域网广播目标：255.255.255.255 及所有活动 IPv4 接口的子网定向广播
-      final broadcastTargets = <InternetAddress>{
-        InternetAddress('255.255.255.255'),
-      };
+      final broadcastTargets = <InternetAddress>{InternetAddress('255.255.255.255')};
       final localSubnets = <String>{};
       try {
         final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
@@ -203,8 +297,8 @@ class SyncService {
 
       // 多轮快速发包防止 WiFi 链路丢包
       sendBroadcasts();
-      Timer(const Duration(milliseconds: 250), sendBroadcasts);
-      Timer(const Duration(milliseconds: 550), sendBroadcasts);
+      timers.add(Timer(const Duration(milliseconds: 250), sendBroadcasts));
+      timers.add(Timer(const Duration(milliseconds: 550), sendBroadcasts));
 
       socket.listen((event) {
         if (event == RawSocketEvent.read) {
@@ -222,7 +316,7 @@ class SyncService {
                   'port': port,
                   'host': '$ip:$port',
                   'name': pcName,
-                  'version': json['version']?.toString() ?? '1.5.2',
+                  'version': json['version']?.toString() ?? '1.5.4',
                 };
                 if (!completer.isCompleted) {
                   completer.complete(info);
@@ -234,51 +328,59 @@ class SyncService {
       });
 
       // 4. 关键穿透：若 300ms 后 UDP 广播仍未收到响应（如路由器对网线与 WiFi 隔离丢弃 UDP），自动启动子网并发 HTTP 扫描
-      Timer(const Duration(milliseconds: 300), () async {
-        if (completer.isCompleted) return;
-        try {
-          for (final subnet in localSubnets) {
-            if (completer.isCompleted) break;
-            const batchSize = 30;
-            for (int i = 1; i <= 254; i += batchSize) {
+      timers.add(
+        Timer(const Duration(milliseconds: 300), () async {
+          if (completer.isCompleted) return;
+          try {
+            for (final subnet in localSubnets) {
               if (completer.isCompleted) break;
-              final end = min(i + batchSize, 255);
-              final batchFutures = <Future>[];
-              for (int hostNum = i; hostNum < end; hostNum++) {
-                final targetIp = '$subnet.$hostNum';
-                final targetUri = Uri.parse('http://$targetIp:52080/api/ping');
-                batchFutures.add(
-                  _httpClient.get(targetUri).timeout(const Duration(milliseconds: 400)).then((res) {
-                    if (res.statusCode == 200 && !completer.isCompleted) {
-                      try {
-                        final pingData = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-                        if (pingData['service'] == 'TampoSyncService' || pingData['status'] == 'ok') {
-                          final name = (pingData['device'] ?? pingData['name'] ?? 'PC-HOST').toString();
-                          final info = {
-                            'ip': targetIp,
-                            'port': 52080,
-                            'host': '$targetIp:52080',
-                            'name': name,
-                            'version': (pingData['version'] ?? '1.5.2').toString(),
-                          };
-                          completer.complete(info);
-                        }
-                      } catch (_) {}
-                    }
-                  }).catchError((_) {}),
-                );
+              const batchSize = 30;
+              for (int i = 1; i <= 254; i += batchSize) {
+                if (completer.isCompleted) break;
+                final end = min(i + batchSize, 255);
+                final batchFutures = <Future>[];
+                for (int hostNum = i; hostNum < end; hostNum++) {
+                  final targetIp = '$subnet.$hostNum';
+                  final targetUri = Uri.parse('http://$targetIp:52080/api/ping');
+                  batchFutures.add(
+                    _httpClient
+                        .get(targetUri)
+                        .timeout(const Duration(milliseconds: 400))
+                        .then((res) {
+                          if (res.statusCode == 200 && !completer.isCompleted) {
+                            try {
+                              final pingData = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+                              if (pingData['service'] == 'TampoSyncService' || pingData['status'] == 'ok') {
+                                final name = (pingData['device'] ?? pingData['name'] ?? 'PC-HOST').toString();
+                                final info = {
+                                  'ip': targetIp,
+                                  'port': 52080,
+                                  'host': '$targetIp:52080',
+                                  'name': name,
+                                  'version': (pingData['version'] ?? '1.5.4').toString(),
+                                };
+                                completer.complete(info);
+                              }
+                            } catch (_) {}
+                          }
+                        })
+                        .catchError((_) {}),
+                  );
+                }
+                await Future.wait(batchFutures);
               }
-              await Future.wait(batchFutures);
             }
-          }
-        } catch (_) {}
-      });
+          } catch (_) {}
+        }),
+      );
 
-      Timer(timeout, () {
-        if (!completer.isCompleted) {
-          completer.complete(null);
-        }
-      });
+      timers.add(
+        Timer(timeout, () {
+          if (!completer.isCompleted) {
+            completer.complete(null);
+          }
+        }),
+      );
 
       final res = await completer.future;
       if (res != null) {
@@ -287,21 +389,24 @@ class SyncService {
         await _db.setSetting('paired_host', res['host']);
         await _db.setSetting('paired_pc_name', res['name']);
         addLog('成功连接电脑主机: ${res['name']} (${res['host']})');
-        statusNotifier.value = SyncStatus.idle;
+        if (updateStatus) statusNotifier.value = SyncStatus.idle;
         if (isPairedNotifier.value) {
           ensureSseConnected();
         }
         return res;
       } else {
         addLog('未探测到新主机响应，使用当前配置');
-        statusNotifier.value = SyncStatus.idle;
+        if (updateStatus) statusNotifier.value = SyncStatus.idle;
         return null;
       }
     } catch (e) {
       addLog('局域网探测异常: $e', isError: true);
-      statusNotifier.value = SyncStatus.idle;
+      if (updateStatus) statusNotifier.value = SyncStatus.idle;
       return null;
     } finally {
+      for (final t in timers) {
+        t.cancel();
+      }
       socket?.close();
     }
   }
@@ -341,21 +446,15 @@ class SyncService {
         'deviceModel': devModel,
       };
 
-      final res = await _httpClient.post(
-        Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      ).timeout(const Duration(seconds: 8));
+      final res = await _httpClient
+          .post(Uri.parse(url), headers: {'Content-Type': 'application/json'}, body: jsonEncode(payload))
+          .timeout(const Duration(seconds: 8));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
         final token = data['token']?.toString() ?? '';
         if (token.isNotEmpty) {
-          _pairedToken = token;
-          await _db.setSetting('paired_token', token);
-          await _db.setSetting('paired_host', rawHost.trim());
-          pairedHostNotifier.value = rawHost.trim();
-          isPairedNotifier.value = true;
+          await _replacePairing(token, rawHost.trim());
           statusNotifier.value = SyncStatus.success;
           ensureSseConnected();
           addLog('配对成功！已获得安全信任长效 Token 并建立实时下行通道');
@@ -384,10 +483,7 @@ class SyncService {
 
   /// 解除绑定
   Future<void> unpairDevice() async {
-    _pairedToken = null;
-    await _db.deleteSetting('paired_token');
-    isPairedNotifier.value = false;
-    _disconnectSse(keepTimer: false);
+    await _replacePairing(null, null);
     addLog('已解除与电脑端的设备信任绑定');
   }
 
@@ -435,15 +531,18 @@ class SyncService {
   /// 建立到电脑端 TampoSyncService 的轻量级 SSE 广播长连接通道
   Future<void> _connectSseStream() async {
     _disconnectSse(keepTimer: false);
+    final int gen = _sseGeneration;
 
     if (!isPairedNotifier.value) return;
     final host = pairedHostNotifier.value ?? await _db.getSetting('paired_host');
+    if (gen != _sseGeneration) return;
     if (host == null || host.trim().isEmpty || _pairedToken == null || _pairedToken!.isEmpty) {
       return;
     }
 
     final serverUrl = formatServerUrl(host);
     final devId = await _getOrCreateDeviceId();
+    if (gen != _sseGeneration) return;
     final devModel = Uri.encodeComponent(_getDeviceModel());
     final devName = Uri.encodeComponent('Tampo Android Mobile');
     final uri = Uri.parse('$serverUrl/api/sync/events?deviceId=$devId&deviceName=$devName&deviceModel=$devModel');
@@ -454,12 +553,26 @@ class SyncService {
       _sseHttpClient = client;
 
       final request = await client.getUrl(uri);
+      if (gen != _sseGeneration) {
+        client.close(force: true);
+        return;
+      }
       request.headers.set('Authorization', 'Bearer $_pairedToken');
       request.headers.set('X-Sync-Token', _pairedToken!);
       request.headers.set('Accept', 'text/event-stream');
       request.headers.set('Cache-Control', 'no-cache');
 
       final response = await request.close();
+      if (gen != _sseGeneration) {
+        client.close(force: true);
+        return;
+      }
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        client.close(force: true);
+        addLog('同步授权失效 (HTTP ${response.statusCode})，电脑端已解除绑定', isError: true);
+        await unpairDevice();
+        return;
+      }
       if (response.statusCode != 200) {
         client.close(force: true);
         _scheduleSseReconnect();
@@ -476,35 +589,39 @@ class SyncService {
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen(
-        (line) {
-          final trimmed = line.trim();
-          if (trimmed.isEmpty) {
-            if (currentEvent.isNotEmpty && buffer.isNotEmpty) {
-              _handleSseEvent(currentEvent, buffer.toString());
-            }
-            currentEvent = '';
-            buffer.clear();
-          } else if (trimmed.startsWith(':')) {
-            // 心跳保活 (: keep-alive)
-          } else if (trimmed.startsWith('event:')) {
-            currentEvent = trimmed.substring(6).trim();
-          } else if (trimmed.startsWith('data:')) {
-            final dataContent = trimmed.substring(5).trim();
-            if (buffer.isNotEmpty) buffer.write('\n');
-            buffer.write(dataContent);
-          }
-        },
-        onError: (err) {
-          isSseConnectedNotifier.value = false;
-          _scheduleSseReconnect();
-        },
-        onDone: () {
-          isSseConnectedNotifier.value = false;
-          _scheduleSseReconnect();
-        },
-        cancelOnError: true,
-      );
+            (line) {
+              if (gen != _sseGeneration) return;
+              final trimmed = line.trim();
+              if (trimmed.isEmpty) {
+                if (currentEvent.isNotEmpty && buffer.isNotEmpty) {
+                  _handleSseEvent(currentEvent, buffer.toString());
+                }
+                currentEvent = '';
+                buffer.clear();
+              } else if (trimmed.startsWith(':')) {
+                // 心跳保活 (: keep-alive)
+              } else if (trimmed.startsWith('event:')) {
+                currentEvent = trimmed.substring(6).trim();
+              } else if (trimmed.startsWith('data:')) {
+                final dataContent = trimmed.substring(5).trim();
+                if (buffer.isNotEmpty) buffer.write('\n');
+                buffer.write(dataContent);
+              }
+            },
+            onError: (err) {
+              if (gen != _sseGeneration) return;
+              isSseConnectedNotifier.value = false;
+              _scheduleSseReconnect();
+            },
+            onDone: () {
+              if (gen != _sseGeneration) return;
+              isSseConnectedNotifier.value = false;
+              _scheduleSseReconnect();
+            },
+            cancelOnError: true,
+          );
     } catch (e) {
+      if (gen != _sseGeneration) return;
       isSseConnectedNotifier.value = false;
       _scheduleSseReconnect();
     }
@@ -542,68 +659,32 @@ class SyncService {
   Future<void> _checkAndHandleSyncEpoch(String? incomingEpoch) async {
     if (incomingEpoch == null || incomingEpoch.trim().isEmpty) return;
     final storedEpoch = await _db.getSetting('sync_epoch');
-    if (storedEpoch != null && storedEpoch.isNotEmpty && storedEpoch != incomingEpoch) {
-      addLog('检测到电脑端执行了数据维护/恢复操作 (纪元重置: $storedEpoch -> $incomingEpoch)，执行权威全量覆盖同步以消除冲突');
-      // 1. 废弃本地增量基准
-      await _db.setSetting('last_sync_time', '0');
-      lastSyncTimeNotifier.value = null;
-      // 2. 清空本地墓碑，防止旧删除指令反向杀死刚恢复的单词
-      await _db.clearTombstones();
-      // 3. 记录新纪元
-      await _db.setSetting('sync_epoch', incomingEpoch);
-      // 4. 执行权威向下覆盖拉取（不向服务端推脏数据）
-      await performAuthoritativeDownwardSync();
-      return;
-    }
-    if (storedEpoch == null || storedEpoch.isEmpty) {
-      await _db.setSetting('sync_epoch', incomingEpoch);
-      await performAuthoritativeDownwardSync();
-    }
+    if (storedEpoch == incomingEpoch || !isPairedNotifier.value) return;
+    // SSE 只触发串行同步，不能提前修改纪元或清除未确认的变更。
+    await performSync(
+      isAuto: true,
+      forceFull: true,
+      triggerReason: storedEpoch == null ? 'initial_pair_sync' : 'epoch_changed',
+    );
   }
 
-  /// 权威向下覆盖同步：只从电脑端拉取全量覆盖本地，绝不向电脑端推回任何本地旧状态
-  Future<SyncReport> performAuthoritativeDownwardSync() async {
-    final host = pairedHostNotifier.value ?? await _db.getSetting('paired_host');
-    if (host == null || host.trim().isEmpty) {
-      return SyncReport(syncedLists: 0, insertedWords: 0, updatedWords: 0, syncedLogs: 0);
-    }
-    final serverUrl = formatServerUrl(host);
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-    };
-    if (_pairedToken != null && _pairedToken!.isNotEmpty) {
-      headers['Authorization'] = 'Bearer $_pairedToken';
-      headers['X-Sync-Token'] = _pairedToken!;
-    }
-
-    final pullUrl = '$serverUrl/api/sync/pull';
-    final pullRes = await _httpClient.post(Uri.parse(pullUrl), headers: headers).timeout(const Duration(seconds: 30));
-    if (pullRes.statusCode != 200) {
-      throw Exception('权威拉取数据失败 (HTTP ${pullRes.statusCode})');
-    }
-
-    final pullData = jsonDecode(utf8.decode(pullRes.bodyBytes)) as Map<String, dynamic>;
-    final report = await _mergeIncomingData(pullData, forceFull: true, isAuthoritativeEpoch: true);
-    lastSyncTimeNotifier.value = DateTime.now();
-    totalRealtimeSyncCountNotifier.value += 1;
-    statusNotifier.value = SyncStatus.success;
-    addLog('权威数据对齐完成！(${report.summary})');
-    DataEventService.instance.notify('sync_finished');
-    return report;
-  }
+  Future<SyncReport> performAuthoritativeDownwardSync() => performSync(forceFull: true, triggerReason: 'manual_pull');
 
   void _scheduleSseReconnect() {
     _sseReconnectTimer?.cancel();
     if (!isPairedNotifier.value) return;
 
+    final int gen = _sseGeneration;
     final delaySec = _sseRetryBackoffSec;
     _sseRetryBackoffSec = min(_sseRetryBackoffSec * 2, 30);
     _sseReconnectTimer = Timer(Duration(seconds: delaySec), () {
+      if (gen != _sseGeneration || !isPairedNotifier.value) return;
       _connectSseStream();
     });
   }
 
   void _disconnectSse({bool keepTimer = false}) {
+    _sseGeneration++;
     if (!keepTimer) {
       _sseReconnectTimer?.cancel();
       _sseReconnectTimer = null;
@@ -636,10 +717,19 @@ class SyncService {
   }
 
   /// 触发防抖自动同步 (默认 1.5 秒防抖，SSE 广播可传更低延迟)
+  static bool _pullOnly(String? reason) =>
+      reason == 'sse_data_changed' || reason == 'sse_event' || reason == 'manual_pull' || reason == 'epoch_changed';
+
+  static String? _combineReasons(String? pending, String? next) =>
+      pending != null && !_pullOnly(pending) && _pullOnly(next) ? pending : next;
+
   void triggerAutoSyncDebounced([String reason = 'data_changed', int debounceMs = 1500]) {
     _debounceTimer?.cancel();
+    _debouncedReason = _combineReasons(_debouncedReason, reason);
     _debounceTimer = Timer(Duration(milliseconds: debounceMs), () {
-      performSync(isAuto: true, triggerReason: reason);
+      final pending = _debouncedReason;
+      _debouncedReason = null;
+      performSync(isAuto: true, triggerReason: pending);
     });
   }
 
@@ -664,6 +754,9 @@ class SyncService {
   }) async {
     if (_isPerformingSync) {
       if (isAuto) {
+        _pendingAutoSync = true;
+        _pendingAutoSyncReason = _combineReasons(_pendingAutoSyncReason, triggerReason);
+        _pendingAutoSyncForceFull = _pendingAutoSyncForceFull || forceFull;
         return SyncReport(syncedLists: 0, insertedWords: 0, updatedWords: 0, syncedLogs: 0);
       }
       throw Exception('当前同步任务正在进行中，请稍候');
@@ -674,13 +767,11 @@ class SyncService {
 
     try {
       // 确定目标主机
-      String effectiveHost = (host != null && host.trim().isNotEmpty)
-          ? host.trim()
-          : (pairedHostNotifier.value ?? '');
+      String effectiveHost = (host != null && host.trim().isNotEmpty) ? host.trim() : (pairedHostNotifier.value ?? '');
 
       if (effectiveHost.isEmpty) {
         // 尝试自动 UDP 发现
-        final discovered = await discoverHost();
+        final discovered = await discoverHost(updateStatus: false);
         if (discovered != null) {
           effectiveHost = discovered['host'];
         }
@@ -694,9 +785,7 @@ class SyncService {
       addLog(isAuto ? '触发实时自动同步 ($triggerReason)...' : '正在执行双向数据同步...');
 
       // 构建请求头（优先使用长效 Token，兼容 PIN 码）
-      final headers = <String, String>{
-        'Content-Type': 'application/json',
-      };
+      final headers = <String, String>{'Content-Type': 'application/json'};
       if (_pairedToken != null && _pairedToken!.isNotEmpty) {
         headers['Authorization'] = 'Bearer $_pairedToken';
         headers['X-Sync-Token'] = _pairedToken!;
@@ -704,166 +793,167 @@ class SyncService {
         headers['X-Sync-Pin'] = pin.trim();
       }
 
-      bool hasExecutedAuthoritativeEpoch = false;
+      final generation = _pairGeneration;
+      final token = _pairedToken;
+      final paired = token != null && token.isNotEmpty;
+      final db = await _db.database;
+      final storedEpoch = paired ? await _db.getSetting('sync_epoch') : null;
+      String? currentEpoch = storedEpoch;
+      bool replaced = false;
 
-      Future<void> pushLocalData() async {
-        if (hasExecutedAuthoritativeEpoch) {
-          return;
-        }
-
-        final pushUrl = '$serverUrl/api/sync/push';
-        final lastSync = lastSyncTimeNotifier.value;
-        final bool isIncremental = !forceFull && lastSync != null;
-        final DateTime? sinceTime = isIncremental
-            ? lastSync.subtract(const Duration(seconds: 5))
-            : null;
-
-        final localWords = sinceTime != null
-            ? await _db.getWordsModifiedSince(sinceTime)
-            : await _db.getAllWords();
-        final localLists = sinceTime != null
-            ? await _db.getWordListsModifiedSince(sinceTime)
-            : await _db.getAllWordLists();
-        final localLogs = sinceTime != null
-            ? await _db.getReviewLogsModifiedSince(sinceTime)
-            : await _db.getAllReviewLogs();
-        final localTombstones = sinceTime != null
-            ? await _db.getTombstonesModifiedSince(sinceTime)
-            : await _db.getAllTombstones();
-
-        // 增量优化：如果本地没有任何变动的脏数据，直接跳过推送，极大减轻网络和序列化开销
-        if (isIncremental &&
-            localWords.isEmpty &&
-            localLists.isEmpty &&
-            localLogs.isEmpty &&
-            localTombstones.isEmpty) {
-          return;
-        }
-
-        final currentEpoch = await _db.getSetting('sync_epoch');
-        final pushPayload = {
-          'wordLists': localLists.map((l) => l.toMap()).toList(),
-          'words': localWords.map((w) => w.toSyncMap()).toList(),
-          'reviewLogs': localLogs.map((l) => l.toSyncMap()).toList(),
-          'tombstones': localTombstones.map((t) => {
-            'entityType': t['entityType'],
-            'entityKey': t['entityKey'],
-            'deletedAt': t['deletedAt'],
-          }).toList(),
-          'timestamp': DateTime.now().toIso8601String(),
-          'deviceName': 'Tampo Android Mobile',
-          'syncEpoch': currentEpoch,
-        };
-
-        final pushRes = await _httpClient.post(
-          Uri.parse(pushUrl),
-          headers: headers,
-          body: jsonEncode(pushPayload),
-        ).timeout(const Duration(seconds: 60));
-
-        if (pushRes.statusCode == 503) {
-          addLog('电脑端正在进行数据维护与备份还原，同步锁定中');
-          return;
-        }
-        if (pushRes.statusCode == 409) {
-          final errData = jsonDecode(utf8.decode(pushRes.bodyBytes)) as Map<String, dynamic>;
-          final newEpoch = (errData['syncEpoch'] ?? errData['sync_epoch'])?.toString();
-          addLog('电脑端已进入全新纪元，拒绝旧数据推送，准备执行权威向下同步对齐');
-          hasExecutedAuthoritativeEpoch = true;
-          await _checkAndHandleSyncEpoch(newEpoch);
-          return;
-        }
-        if (pushRes.statusCode != 200) {
-          throw Exception('推送数据失败 (HTTP ${pushRes.statusCode})');
+      void checkBinding() {
+        if (generation != _pairGeneration || token != _pairedToken) {
+          throw StateError('配对设备已变化，请重新同步');
         }
       }
 
-      Future<SyncReport> pullRemoteData() async {
-        final lastSync = lastSyncTimeNotifier.value;
-        final bool isIncremental = !forceFull && lastSync != null;
-        String pullUrl = '$serverUrl/api/sync/pull';
-        if (isIncremental) {
-          final sinceMs = lastSync.subtract(const Duration(seconds: 5)).millisecondsSinceEpoch;
-          pullUrl = '$serverUrl/api/sync/pull?since=$sinceMs';
+      Future<Map<String, dynamic>> request(String path, {Object? body}) async {
+        checkBinding();
+        final response = await _httpClient
+            .post(
+              Uri.parse('$serverUrl/api/sync/$path'),
+              headers: headers,
+              body: body == null ? null : jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 60));
+        checkBinding();
+        if (response.statusCode == 401 || response.statusCode == 403) {
+          if (paired) await unpairDevice();
+          throw Exception('认证未通过，请重新配对');
         }
-
-        final pullRes = await _httpClient.post(
-          Uri.parse(pullUrl),
-          headers: headers,
-        ).timeout(const Duration(seconds: 15));
-
-        if (pullRes.statusCode == 503) {
-          addLog('电脑端正在进行数据维护与备份还原，同步锁定中');
-          return SyncReport(syncedLists: 0, insertedWords: 0, updatedWords: 0, syncedLogs: 0);
+        if (response.statusCode == 503) throw Exception('电脑端正在维护，请稍后重试');
+        if (response.statusCode != 200 && !(path == 'push' && response.statusCode == 409)) {
+          throw Exception('同步失败 (HTTP ${response.statusCode})');
         }
-        if (pullRes.statusCode == 401 || pullRes.statusCode == 403) {
-          if (_pairedToken != null) {
-            await unpairDevice();
+        final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        if (response.statusCode == 409) {
+          if (data['error'] != 'epoch_mismatch') throw Exception('同步冲突，请重试');
+          throw _EpochChanged(data['syncEpoch'] as String);
+        }
+        return data;
+      }
+
+      Future<SyncReport> pull({String? expectedEpoch}) async {
+        final start = DateTime.now();
+        final since = lastSyncTimeNotifier.value;
+        final incremental = expectedEpoch == null && !forceFull && since != null && paired && currentEpoch != null;
+        final data = await request(
+          incremental ? 'pull?since=${computeClockAdjustedSinceMs(since, _clockSkewMs)}' : 'pull',
+        );
+        final incoming = (data['syncEpoch'] ?? data['sync_epoch']) as String?;
+        if (paired && (incoming == null || incoming.trim().isEmpty)) {
+          throw const FormatException('响应缺少同步纪元');
+        }
+        if (expectedEpoch != null && expectedEpoch != incoming) {
+          throw const FormatException('下载期间电脑端纪元已变化，请重试');
+        }
+        if (expectedEpoch == null && shouldTriggerAuthoritativeSync(currentEpoch, incoming)) {
+          // 丢弃发现纪元变化的响应，重新请求不带 since 的、明确标记的完整快照。
+          return pull(expectedEpoch: incoming);
+        }
+        if (['wordLists', 'words', 'reviewLogs', 'tombstones'].any((key) => data[key] is! List)) {
+          throw const FormatException('同步数据不完整');
+        }
+        final SyncSnapshot? snapshot;
+        if (expectedEpoch != null) {
+          if (!paired || serverUrl != formatServerUrl(pairedHostNotifier.value ?? '')) {
+            throw StateError('快照来源与当前配对电脑不一致');
           }
-          throw Exception('认证未通过，电脑端已解除绑定或配对码无效');
+          snapshot = SyncSnapshot(data, expectedEpoch, await _db.getSetting('device_id') ?? '');
+        } else {
+          snapshot = null;
         }
-        if (pullRes.statusCode != 200) {
-          throw Exception('拉取数据失败 (HTTP ${pullRes.statusCode})');
-        }
-
-        final pullData = jsonDecode(utf8.decode(pullRes.bodyBytes)) as Map<String, dynamic>;
-        bool isAuthoritativeEpoch = false;
-        if (pullData.containsKey('syncEpoch') || pullData.containsKey('sync_epoch')) {
-          final epoch = (pullData['syncEpoch'] ?? pullData['sync_epoch'])?.toString();
-          if (epoch != null && epoch.isNotEmpty) {
-            final storedEpoch = await _db.getSetting('sync_epoch');
-            if (storedEpoch != null && storedEpoch.isNotEmpty && storedEpoch != epoch) {
-              addLog('检测到电脑端恢复了历史快照 (纪元更新: $epoch)，执行权威全量覆盖');
-              await _db.clearTombstones();
-              await _db.setSetting('sync_epoch', epoch);
-              await _db.setSetting('last_sync_time', '0');
-              lastSyncTimeNotifier.value = null;
-              isAuthoritativeEpoch = true;
-              hasExecutedAuthoritativeEpoch = true;
-            } else if (storedEpoch == null || storedEpoch.isEmpty) {
-              await _db.setSetting('sync_epoch', epoch);
-            }
+        final applied = await db.transaction((txn) async {
+          checkBinding();
+          final SyncReport report;
+          if (snapshot case final SyncSnapshot full) {
+            await full.replace(txn);
+            report = SyncReport(
+              syncedLists: full.lists.length,
+              insertedWords: full.words.length,
+              updatedWords: 0,
+              syncedLogs: full.logs.length,
+              contentChanged: true,
+            );
+            // 原纪元的上传进度不适用于新库。下次双向同步须完整确认。
+            await txn.delete('app_settings', where: "key = 'last_upload_time'");
+          } else {
+            report = await _mergeIncomingData(txn, data, forceFull: !incremental);
           }
+          if (paired) {
+            await _writeSetting(txn, 'sync_epoch', incoming!);
+            await _writeSetting(txn, 'last_sync_time', start.millisecondsSinceEpoch.toString());
+          }
+          return report;
+        });
+        checkBinding();
+        if (paired) {
+          currentEpoch = incoming;
+          lastSyncTimeNotifier.value = start;
         }
-        if (pullData.containsKey('timestamp')) {
-          _calibrateClockSkew(pullData['serverTime'], pullData['timestamp']);
+        replaced = snapshot != null;
+        _calibrateClockSkew(data['serverTime'], data['timestamp']);
+        if (applied.hasChanges) DataEventService.instance.notify('sync_finished');
+        return applied;
+      }
+
+      Future<void> push() async {
+        final raw = paired ? await _db.getSetting('last_upload_time') : null;
+        final checkpoint = int.tryParse(raw ?? '');
+        final incremental = !forceFull && checkpoint != null && checkpoint > 0;
+        // 旧版本的 last_sync_time 可能仅代表下行，不可用于跳过首次补传。
+        final since = DateTime.fromMillisecondsSinceEpoch(incremental ? checkpoint - 5000 : 0);
+        final start = DateTime.now();
+        final payload = await db.transaction((txn) async {
+          checkBinding();
+          final words = await _db.getWordsModifiedSince(since, executor: txn);
+          final lists = await _db.getWordListsModifiedSince(since, executor: txn);
+          final logs = await _db.getReviewLogsModifiedSince(since, executor: txn);
+          final tombstones = await _db.getTombstonesModifiedSince(since, executor: txn);
+          if (incremental && words.isEmpty && lists.isEmpty && logs.isEmpty && tombstones.isEmpty) return null;
+          return {
+            'wordLists': lists.map((l) => l.toMap()).toList(),
+            'words': words.map((w) => w.toSyncMap()).toList(),
+            'reviewLogs': logs.map((l) => l.toSyncMap()).toList(),
+            'tombstones': tombstones,
+            'timestamp': start.toIso8601String(),
+            'deviceName': 'Tampo Android Mobile',
+            'syncEpoch': currentEpoch,
+          };
+        });
+        if (payload == null) return;
+        final ack = await request('push', body: payload);
+        if (ack['status'] != 'ok' && ack['success'] != true) throw const FormatException('电脑端未确认写入');
+        if (paired) {
+          if (ack['syncEpoch'] != currentEpoch) throw const FormatException('上传确认的纪元不一致');
+          await db.transaction((txn) async {
+            checkBinding();
+            await _writeSetting(txn, 'last_upload_time', start.millisecondsSinceEpoch.toString());
+          });
         }
-        return await _mergeIncomingData(pullData, forceFull: forceFull || isAuthoritativeEpoch, isAuthoritativeEpoch: isAuthoritativeEpoch);
       }
 
       SyncReport report;
-      if (triggerReason == 'sse_data_changed' || triggerReason == 'sse_event') {
-        // 接收到电脑端 SSE 下行广播通知：单向拉取合并电脑端变动，严禁反向推回电脑，彻底切断乒乓无限回音
-        report = await pullRemoteData();
-      } else {
-        final bool pushFirst = (triggerReason != null &&
+      try {
+        final pushFirst =
+            paired &&
+            storedEpoch != null &&
+            !_pullOnly(triggerReason) &&
+            triggerReason != null &&
             triggerReason != 'app_active' &&
-            triggerReason != 'timer');
-        if (pushFirst) {
-          // 本地数据刚刚产生变动（打卡复习、标记状态等）：先将最新修改推送至电脑端落盘合并，再拉取对齐
-          await pushLocalData();
-          if (hasExecutedAuthoritativeEpoch) {
-            report = SyncReport(syncedLists: 0, insertedWords: 0, updatedWords: 0, syncedLogs: 0);
-          } else {
-            report = await pullRemoteData();
-          }
-        } else {
-          // 常规心跳或手动同步：先拉取远端更新合并，再将本地最新合并结果推回电脑
-          report = await pullRemoteData();
-          if (!hasExecutedAuthoritativeEpoch) {
-            await pushLocalData();
-          }
-        }
+            triggerReason != 'timer';
+        if (pushFirst) await push();
+        report = await pull();
+        if (!pushFirst && !_pullOnly(triggerReason) && !replaced) await push();
+      } on _EpochChanged catch (error) {
+        if (!shouldTriggerAuthoritativeSync(currentEpoch, error.epoch)) rethrow;
+        report = await pull(expectedEpoch: error.epoch);
       }
 
-      lastSyncTimeNotifier.value = DateTime.now();
       totalRealtimeSyncCountNotifier.value += 1;
       statusNotifier.value = SyncStatus.success;
 
       addLog('实时同步成功！(${report.summary})');
-      if (report.hasChanges) {
-        DataEventService.instance.notify('sync_finished');
-      }
 
       return report;
     } catch (e) {
@@ -875,52 +965,34 @@ class SyncService {
       return SyncReport(syncedLists: 0, insertedWords: 0, updatedWords: 0, syncedLogs: 0);
     } finally {
       _isPerformingSync = false;
+      final bool retryAuto = _pendingAutoSync;
+      final String? pendingReason = _pendingAutoSyncReason;
+      final bool retryForceFull = _pendingAutoSyncForceFull;
+      _pendingAutoSync = false;
+      _pendingAutoSyncReason = null;
+      _pendingAutoSyncForceFull = false;
       Future.delayed(const Duration(seconds: 3), () {
         if (statusNotifier.value == SyncStatus.success || statusNotifier.value == SyncStatus.error) {
           statusNotifier.value = SyncStatus.idle;
         }
       });
+      if (retryAuto &&
+          isPairedNotifier.value &&
+          (isAutoSyncEnabledNotifier.value ||
+              pendingReason == 'initial_pair_sync' ||
+              pendingReason == 'epoch_changed')) {
+        Future.microtask(
+          () =>
+              performSync(isAuto: true, forceFull: retryForceFull, triggerReason: pendingReason ?? 'pending_auto_sync'),
+        );
+      }
     }
   }
 
   /// 兼容旧版调用方法：拉取全部数据
-  Future<SyncReport> pullFromPC(String rawHost, String pin) async {
-    final serverUrl = formatServerUrl(rawHost);
-    final url = '$serverUrl/api/sync/pull';
+  Future<SyncReport> pullFromPC(String rawHost, String pin) =>
+      performSync(host: rawHost, pin: pin, forceFull: true, triggerReason: 'manual_pull');
 
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-    };
-    if (_pairedToken != null && _pairedToken!.isNotEmpty) {
-      headers['Authorization'] = 'Bearer $_pairedToken';
-      headers['X-Sync-Token'] = _pairedToken!;
-    } else {
-      headers['X-Sync-Pin'] = pin.trim();
-    }
-
-    final res = await _httpClient.post(
-      Uri.parse(url),
-      headers: headers,
-    ).timeout(const Duration(seconds: 15));
-
-    if (res.statusCode == 401 || res.statusCode == 403) {
-      throw Exception('PIN 码或凭据校验失败，请检查电脑端显示的配对码');
-    }
-
-    if (res.statusCode != 200) {
-      throw Exception('拉取失败 (HTTP ${res.statusCode}): ${res.body}');
-    }
-
-    final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-    final report = await _mergeIncomingData(data, forceFull: true);
-    lastSyncTimeNotifier.value = DateTime.now();
-    statusNotifier.value = SyncStatus.success;
-    addLog('手动拉取完成 (${report.summary})');
-    DataEventService.instance.notify('sync_finished');
-    return report;
-  }
-
-  /// 兼容旧版调用方法：双向数据同步
   Future<SyncReport> biDirectionalSync(String rawHost, String pin) async {
     return await performSync(isAuto: false, host: rawHost, pin: pin);
   }
@@ -937,7 +1009,16 @@ class SyncService {
   }
 
   /// 双向合并接收到的数据 (支持基于 affectedWordIds 的针对性 FSRS 快速重放与权威纪元恢复)
-  Future<SyncReport> _mergeIncomingData(Map<String, dynamic> data, {bool forceFull = false, bool isAuthoritativeEpoch = false}) async {
+  Future<SyncReport> _mergeIncomingData(Transaction txn, Map<String, dynamic> data, {required bool forceFull}) async {
+    Future<int> changes() async => Sqflite.firstIntValue(await txn.rawQuery('SELECT total_changes()'))!;
+    final before = await changes();
+    final correctedIds = <int>{};
+    Future<List<Word>> words() async => (await txn.query('words')).map(Word.fromMap).toList();
+    Future<List<WordList>> lists() async => (await txn.query('word_lists')).map(WordList.fromMap).toList();
+    Future<void> removeTombstone(String type, String key) async {
+      await txn.delete('sync_tombstones', where: 'entityType = ? AND entityKey = ?', whereArgs: [type, key]);
+    }
+
     int updatedWords = 0;
     int insertedWords = 0;
     int syncedLists = 0;
@@ -945,10 +1026,10 @@ class SyncService {
     final affectedWordIds = <int>{};
 
     // 0. 处理墓碑 (Tombstones)：优先同步并应用删除与撤销
-    final localTombstones = await _db.getAllTombstones();
+    final localTombstones = await txn.query('sync_tombstones');
     final deletedWordTimes = <String, DateTime?>{};
     final deletedListTimes = <String, DateTime?>{};
-    final deletedLogKeys = <String>{};
+    final deletedLogTimes = <String, DateTime>{};
 
     for (var t in localTombstones) {
       final type = t['entityType']?.toString() ?? '';
@@ -966,19 +1047,21 @@ class SyncService {
           deletedListTimes[key] = delTime;
         }
       } else if (type == 'review_log') {
-        deletedLogKeys.add(key);
+        if (delTime != null && (deletedLogTimes[key]?.isAfter(delTime) != true)) {
+          deletedLogTimes[key] = delTime;
+        }
       }
     }
 
     final incomingTombstones = data['tombstones'] as List? ?? [];
     if (incomingTombstones.isNotEmpty) {
-      final tombWords = await _db.getAllWords();
+      final tombWords = await words();
       final tombWordsByKey = <String, List<Word>>{};
       for (final w in tombWords) {
         tombWordsByKey.putIfAbsent(w.text.trim().toLowerCase(), () => []).add(w);
       }
 
-      final tombLists = await _db.getAllWordLists();
+      final tombLists = await lists();
       final tombListsByKey = <String, List<WordList>>{};
       for (final l in tombLists) {
         tombListsByKey.putIfAbsent(l.name.trim().toLowerCase(), () => []).add(l);
@@ -989,7 +1072,8 @@ class SyncService {
           final entityType = (item['entityType'] ?? item['EntityType'])?.toString() ?? '';
           final entityKey = ((item['entityKey'] ?? item['EntityKey'])?.toString() ?? '').trim().toLowerCase();
           if (entityKey.isEmpty) continue;
-          final tombDeletedAt = DateTime.tryParse((item['deletedAt'] ?? item['DeletedAt'])?.toString() ?? '')?.toLocal();
+          final tombDeletedAt = DateTime.tryParse((item['deletedAt'] ?? item['DeletedAt'])?.toString() ?? '')
+              ?.toLocal();
 
           if (entityType == 'word') {
             final match = tombWordsByKey[entityKey] ?? const <Word>[];
@@ -1001,16 +1085,19 @@ class SyncService {
                   : (w.metaUpdatedAt.isAfter(w.createdAt) ? w.metaUpdatedAt : w.createdAt);
             }
 
-            if (matchTime == null || tombDeletedAt == null || !tombDeletedAt.isBefore(matchTime.subtract(const Duration(seconds: 1)))) {
+            if (matchTime == null ||
+                tombDeletedAt == null ||
+                tombDeletedAt.millisecondsSinceEpoch >= matchTime.millisecondsSinceEpoch) {
               deletedWordTimes[entityKey] = tombDeletedAt;
-              await _db.addTombstone('word', entityKey, deletedAt: tombDeletedAt);
+              await _db.upsertTombstone(txn, 'word', entityKey, tombDeletedAt ?? DateTime.now());
               for (var w in match) {
-                await _db.deleteWord(w.id);
+                await txn.delete('review_logs', where: 'wordId = ?', whereArgs: [w.id]);
+                await txn.delete('words', where: 'id = ?', whereArgs: [w.id]);
               }
               tombWordsByKey.remove(entityKey);
             } else {
               deletedWordTimes.remove(entityKey);
-              await _db.removeTombstone('word', entityKey);
+              await removeTombstone('word', entityKey);
             }
           } else if (entityType == 'word_list') {
             final match = tombListsByKey[entityKey] ?? const <WordList>[];
@@ -1018,20 +1105,35 @@ class SyncService {
                 ? (match.first.updatedAt.isAfter(match.first.createdAt) ? match.first.updatedAt : match.first.createdAt)
                 : null;
 
-            if (matchTime == null || tombDeletedAt == null || !tombDeletedAt.isBefore(matchTime.subtract(const Duration(seconds: 1)))) {
+            if (matchTime == null ||
+                tombDeletedAt == null ||
+                tombDeletedAt.millisecondsSinceEpoch >= matchTime.millisecondsSinceEpoch) {
               deletedListTimes[entityKey] = tombDeletedAt;
-              await _db.addTombstone('word_list', entityKey, deletedAt: tombDeletedAt);
+              await _db.upsertTombstone(txn, 'word_list', entityKey, tombDeletedAt ?? DateTime.now());
               for (var l in match) {
-                await _db.deleteWordList(l.id);
+                await txn.update(
+                  'words',
+                  {
+                    'isInList': 0,
+                    'wordListId': null,
+                    'wordListName': null,
+                    'metaUpdatedAt': (tombDeletedAt ?? DateTime.now()).toIso8601String(),
+                  },
+                  where: 'wordListId = ?',
+                  whereArgs: [l.id],
+                );
+                await txn.delete('word_lists', where: 'id = ?', whereArgs: [l.id]);
               }
               tombListsByKey.remove(entityKey);
             } else {
               deletedListTimes.remove(entityKey);
-              await _db.removeTombstone('word_list', entityKey);
+              await removeTombstone('word_list', entityKey);
             }
           } else if (entityType == 'review_log') {
-            deletedLogKeys.add(entityKey);
-            await _db.addTombstone('review_log', entityKey, deletedAt: tombDeletedAt);
+            final removedAt = tombDeletedAt ?? DateTime.now();
+            if (deletedLogTimes[entityKey]?.isAfter(removedAt) == true) continue;
+            deletedLogTimes[entityKey] = removedAt;
+            await _db.upsertTombstone(txn, 'review_log', entityKey, tombDeletedAt ?? DateTime.now());
             // cleanKey 格式为 wordText_yyyyMMddHHmmss
             final lastUnderscore = entityKey.lastIndexOf('_');
             if (lastUnderscore > 0) {
@@ -1040,11 +1142,16 @@ class SyncService {
               final wMatch = tombWordsByKey[wText] ?? const <Word>[];
               if (wMatch.isNotEmpty) {
                 final word = wMatch.first;
-                final logs = await _db.getReviewLogs(word.id);
+                final logs = (await txn.query(
+                  'review_logs',
+                  where: 'wordId = ?',
+                  whereArgs: [word.id],
+                )).map(ReviewLog.fromMap);
                 for (var l in logs) {
                   final lTime = _formatTimeKey(l.reviewDate);
-                  if (lTime == timePart) {
-                    await _db.revertTodayReview(l.id, isSyncRevert: true);
+                  if (lTime == timePart &&
+                      (l.revisedAt ?? l.reviewDate).millisecondsSinceEpoch <= removedAt.millisecondsSinceEpoch) {
+                    await _db.revertReviewInTransaction(txn, l.id, deletedAt: tombDeletedAt ?? DateTime.now());
                     affectedWordIds.add(word.id);
                     break;
                   }
@@ -1061,22 +1168,8 @@ class SyncService {
         .map((item) => WordList.fromMap(item as Map<String, dynamic>))
         .toList();
 
-    final localLists = await _db.getAllWordLists();
+    final localLists = await lists();
     final localListMap = {for (var l in localLists) l.name.trim().toLowerCase(): l};
-
-    if (isAuthoritativeEpoch) {
-      final incomingListKeys = incomingLists.map((l) => l.name.trim().toLowerCase()).toSet();
-      final db = await _db.database;
-      for (var local in localLists) {
-        final key = local.name.trim().toLowerCase();
-        if (!incomingListKeys.contains(key)) {
-          if (local.id > 0) {
-            await db.delete('word_lists', where: 'id = ?', whereArgs: [local.id]);
-          }
-          localListMap.remove(key);
-        }
-      }
-    }
 
     for (var inList in incomingLists) {
       final key = inList.name.trim().toLowerCase();
@@ -1085,24 +1178,23 @@ class SyncService {
       if (deletedListTimes.containsKey(key)) {
         final delTime = deletedListTimes[key];
         final inListTime = inList.updatedAt.isAfter(inList.createdAt) ? inList.updatedAt : inList.createdAt;
-        if (delTime == null || !delTime.isBefore(inListTime.subtract(const Duration(seconds: 1)))) {
+        if (delTime == null || delTime.millisecondsSinceEpoch >= inListTime.millisecondsSinceEpoch) {
           continue;
         }
         deletedListTimes.remove(key);
-        await _db.removeTombstone('word_list', key);
+        await removeTombstone('word_list', key);
       }
 
       if (!localListMap.containsKey(key)) {
-        final created = await _db.createWordList(inList.name);
-        created.updatedAt = inList.updatedAt;
-        await _db.updateWordList(created);
-        localListMap[key] = created;
+        inList.id = await txn.insert('word_lists', inList.toMap()..remove('id'));
+        localListMap[key] = inList;
         syncedLists++;
       } else {
         final local = localListMap[key]!;
-        if (inList.updatedAt.isAfter(local.updatedAt.add(const Duration(seconds: 1)))) {
+        if (inList.updatedAt.millisecondsSinceEpoch > local.updatedAt.millisecondsSinceEpoch) {
           local.updatedAt = inList.updatedAt;
-          await _db.updateWordList(local);
+          await txn.update('word_lists', local.toMap(), where: 'id = ?', whereArgs: [local.id]);
+          syncedLists++;
         }
       }
     }
@@ -1112,24 +1204,14 @@ class SyncService {
         .map((item) => Word.fromMap(item as Map<String, dynamic>))
         .toList();
 
-    final localWords = await _db.getAllWords();
+    final localWords = await words();
     final localWordMap = {for (var w in localWords) w.text.trim().toLowerCase(): w};
 
-    if (isAuthoritativeEpoch) {
-      final incomingWordKeys = incomingWords.map((w) => w.text.trim().toLowerCase()).toSet();
-      final db = await _db.database;
-      for (var local in localWords) {
-        final key = local.text.trim().toLowerCase();
-        if (!incomingWordKeys.contains(key)) {
-          if (local.id > 0) {
-            await db.delete('words', where: 'id = ?', whereArgs: [local.id]);
-            await db.delete('review_logs', where: 'wordId = ?', whereArgs: [local.id]);
-          }
-          localWordMap.remove(key);
-        }
-      }
-    }
-
+    final inWordMap = {for (final word in incomingWords) word.id: word.text.trim().toLowerCase()};
+    final legacyVersions = {
+      for (final word in incomingWords)
+        if (word.stateUpdatedAt.isAfter(word.createdAt)) word.text.trim().toLowerCase(): word.stateUpdatedAt,
+    };
     for (var inWord in incomingWords) {
       final key = inWord.text.trim().toLowerCase();
       if (key.isEmpty) continue;
@@ -1139,11 +1221,11 @@ class SyncService {
         final inWordMaxTime = inWord.stateUpdatedAt.isAfter(inWord.metaUpdatedAt)
             ? (inWord.stateUpdatedAt.isAfter(inWord.createdAt) ? inWord.stateUpdatedAt : inWord.createdAt)
             : (inWord.metaUpdatedAt.isAfter(inWord.createdAt) ? inWord.metaUpdatedAt : inWord.createdAt);
-        if (delTime == null || !delTime.isBefore(inWordMaxTime.subtract(const Duration(seconds: 1)))) {
+        if (delTime == null || delTime.millisecondsSinceEpoch >= inWordMaxTime.millisecondsSinceEpoch) {
           continue;
         }
         deletedWordTimes.remove(key);
-        await _db.removeTombstone('word', key);
+        await txn.delete('sync_tombstones', where: 'entityType = ? AND entityKey = ?', whereArgs: ['word', key]);
       }
 
       if (localWordMap.containsKey(key)) {
@@ -1152,108 +1234,82 @@ class SyncService {
         final incomingState = inWord.state == 4 ? WordLearningState.mastered.value : inWord.state;
 
         // 【维度 1：学习算法与复习进度状态】
-        // 防御铁律：本地已有学习记录（reps > 0 或不是新词），绝对禁止被对端尚未学习的初始新词状态（reps == 0 && state == New）覆盖！
-        final inStateUtc = inWord.stateUpdatedAt.toUtc().subtract(Duration(milliseconds: _clockSkewMs));
-        final localStateUtc = local.stateUpdatedAt.toUtc();
+        final stateOrder = inWord.stateUpdatedAt.millisecondsSinceEpoch.compareTo(
+          local.stateUpdatedAt.millisecondsSinceEpoch,
+        );
         final localHasProgress = local.reps > 0 || local.state != WordLearningState.newWord.value;
         final inHasProgress = inWord.reps > 0 || incomingState != WordLearningState.newWord.value;
-
-        if (isAuthoritativeEpoch) {
-          // 权威纪元恢复：服务端快照处于绝对权威地位，无条件采纳服务端状态
-          local.state = incomingState;
-          local.stability = inWord.stability;
-          local.difficulty = inWord.difficulty;
-          local.reps = inWord.reps;
-          local.lapses = inWord.lapses;
-          local.lastReviewDate = inWord.lastReviewDate;
-          local.nextReviewDate = inWord.nextReviewDate;
-          local.stateUpdatedAt = inWord.stateUpdatedAt;
-          needUpdate = true;
-        } else if (incomingState == WordLearningState.mastered.value && local.state != WordLearningState.mastered.value) {
-          local.state = WordLearningState.mastered.value;
-          local.nextReviewDate = null;
-          if (inWord.reps > local.reps) {
-            local.stability = inWord.stability;
-            local.difficulty = inWord.difficulty;
-            local.reps = inWord.reps;
-            local.lapses = inWord.lapses;
-            local.lastReviewDate = inWord.lastReviewDate;
-          }
-          local.stateUpdatedAt = inWord.stateUpdatedAt;
-          needUpdate = true;
-        } else if (inHasProgress && !localHasProgress) {
-          // 本地无学习进度，对端有进度 -> 全量采纳对端学习进度
-          local.state = incomingState;
-          local.stability = inWord.stability;
-          local.difficulty = inWord.difficulty;
-          local.reps = inWord.reps;
-          local.lapses = inWord.lapses;
-          local.lastReviewDate = inWord.lastReviewDate;
-          local.nextReviewDate = inWord.nextReviewDate;
-          local.stateUpdatedAt = inWord.stateUpdatedAt;
-          needUpdate = true;
-        } else if (inHasProgress && localHasProgress) {
-          // 双端均有复习进度：采纳更高复习次数或更新时间戳
-          if (inStateUtc.isAfter(localStateUtc.add(const Duration(seconds: 1))) || inWord.reps > local.reps) {
-            local.state = incomingState;
-            local.stability = inWord.stability;
-            local.difficulty = inWord.difficulty;
-            local.reps = max(local.reps, inWord.reps);
-            local.lapses = max(local.lapses, inWord.lapses);
-            local.lastReviewDate = (inWord.lastReviewDate != null && local.lastReviewDate != null)
-                ? (inWord.lastReviewDate!.isAfter(local.lastReviewDate!) ? inWord.lastReviewDate : local.lastReviewDate)
-                : (inWord.lastReviewDate ?? local.lastReviewDate);
-            local.nextReviewDate = inWord.nextReviewDate ?? local.nextReviewDate;
-            local.stateUpdatedAt = inWord.stateUpdatedAt;
+        final neverReviewed = !localHasProgress && !local.stateUpdatedAt.isAfter(local.createdAt);
+        if (incomingState == WordLearningState.mastered.value && local.state != WordLearningState.mastered.value) {
+          if (neverReviewed || stateOrder >= 0) {
+            local.state = WordLearningState.mastered.value;
+            local.nextReviewDate = null;
+            if (inWord.reps > local.reps && inWord.stability < 30000) {
+              local.stability = inWord.stability;
+              local.difficulty = inWord.difficulty;
+              local.reps = inWord.reps;
+              local.lapses = inWord.lapses;
+              local.lastReviewDate = inWord.lastReviewDate;
+            }
+            if (stateOrder > 0) local.stateUpdatedAt = inWord.stateUpdatedAt;
             needUpdate = true;
           }
+        } else if (isIncomingExplicitResetToNew(
+          incomingState: incomingState,
+          incomingReps: inWord.reps,
+          localHasProgress: localHasProgress,
+          incomingCreatedAt: inWord.createdAt,
+          incomingStateUpdatedAt: inWord.stateUpdatedAt,
+          localStateUpdatedAt: local.stateUpdatedAt,
+          clockSkewMs: _clockSkewMs,
+        )) {
+          // 对端明确重学重置：仅在远端 stateUpdatedAt 明确新于本地时才重置本地学习状态
+          local.state = WordLearningState.newWord.value;
+          local.stability = 0.0;
+          local.difficulty = 0.0;
+          local.reps = 0;
+          local.lapses = 0;
+          local.lastReviewDate = null;
+          local.nextReviewDate = null;
+          local.stateUpdatedAt = inWord.stateUpdatedAt;
+          needUpdate = true;
+        } else if (inHasProgress && (stateOrder > 0 || neverReviewed)) {
+          local.state = incomingState;
+          if (!(incomingState == WordLearningState.mastered.value && inWord.stability >= 30000)) {
+            local.stability = inWord.stability;
+          }
+          local.difficulty = inWord.difficulty;
+          local.reps = inWord.reps;
+          local.lapses = inWord.lapses;
+          local.lastReviewDate = inWord.lastReviewDate;
+          local.nextReviewDate = incomingState == WordLearningState.mastered.value ? null : inWord.nextReviewDate;
+          if (stateOrder > 0) local.stateUpdatedAt = inWord.stateUpdatedAt;
+          needUpdate = true;
         }
 
-        // 【维度 2：词单归属与元数据，由 metaUpdatedAt 独立裁决】
-        // 防御铁律：远端若没有词单（wordListName 为空），且本地已有词单，绝不轻易清空本地词单，除非远端经历明确移出词单操作
-        final inMetaUtc = inWord.metaUpdatedAt.toUtc().subtract(Duration(milliseconds: _clockSkewMs));
-        final localMetaUtc = local.metaUpdatedAt.toUtc();
-        final inHasList = inWord.wordListName != null && inWord.wordListName!.trim().isNotEmpty;
-        final localHasList = local.isInList && (local.wordListName != null || local.wordListId != null);
-
-        if (isAuthoritativeEpoch) {
-          if (inHasList && localListMap.containsKey(inWord.wordListName!.trim().toLowerCase())) {
-            final mappedList = localListMap[inWord.wordListName!.trim().toLowerCase()]!;
-            local.wordListId = mappedList.id;
-            local.wordListName = mappedList.name;
-            local.isInList = true;
-          } else {
-            local.wordListId = null;
-            local.wordListName = null;
-            local.isInList = false;
-          }
+        final target = inWord.wordListName?.trim() ?? '';
+        final current = local.wordListName?.trim() ?? '';
+        final metaOrder = inWord.metaUpdatedAt.millisecondsSinceEpoch.compareTo(
+          local.metaUpdatedAt.millisecondsSinceEpoch,
+        );
+        final explicitAssignment =
+            target.isNotEmpty || (!inWord.isInList && inWord.metaUpdatedAt.isAfter(inWord.createdAt));
+        final wins = metaOrder > 0 || (metaOrder == 0 && target.compareTo(current) > 0);
+        final mapped = localListMap[target.toLowerCase()];
+        if (wins && explicitAssignment && (target.isEmpty || mapped != null)) {
+          local.wordListId = mapped?.id;
+          local.wordListName = mapped?.name;
+          local.isInList = mapped != null;
           local.metaUpdatedAt = inWord.metaUpdatedAt;
           needUpdate = true;
-        } else if (inHasList) {
-          if (localListMap.containsKey(inWord.wordListName!.trim().toLowerCase())) {
-            final mappedList = localListMap[inWord.wordListName!.trim().toLowerCase()]!;
-            if (local.wordListId != mappedList.id || local.wordListName != mappedList.name || !local.isInList) {
-              local.wordListId = mappedList.id;
-              local.wordListName = mappedList.name;
-              local.isInList = true;
-              local.metaUpdatedAt = inWord.metaUpdatedAt;
-              needUpdate = true;
-            }
-          }
-        } else if (localHasList) {
-          final isExplicitUnlist = inWord.metaUpdatedAt.isAfter(inWord.createdAt.add(const Duration(seconds: 2))) &&
-              inMetaUtc.isAfter(localMetaUtc.add(const Duration(seconds: 1)));
-          if (isExplicitUnlist) {
-            local.wordListId = null;
-            local.wordListName = null;
-            local.isInList = false;
-            local.metaUpdatedAt = inWord.metaUpdatedAt;
-            needUpdate = true;
-          }
         }
-
+        if (metaOrder > 0 && local.text != inWord.text) {
+          local.text = inWord.text;
+          local.metaUpdatedAt = inWord.metaUpdatedAt;
+          needUpdate = true;
+        }
         if (needUpdate) {
-          await _db.updateWord(local);
+          await txn.update('words', local.toMap(), where: 'id = ?', whereArgs: [local.id]);
           affectedWordIds.add(local.id);
           updatedWords++;
         }
@@ -1261,9 +1317,9 @@ class SyncService {
         // 本地没有的新单词，直接导入
         int? targetListId;
         String? targetListName;
-        if (inWord.wordListName != null &&
-            localListMap.containsKey(inWord.wordListName!.trim().toLowerCase())) {
-          final mappedList = localListMap[inWord.wordListName!.trim().toLowerCase()]!;
+        final inListKey = inWord.wordListName?.trim().toLowerCase() ?? '';
+        if (inListKey.isNotEmpty && !deletedListTimes.containsKey(inListKey) && localListMap.containsKey(inListKey)) {
+          final mappedList = localListMap[inListKey]!;
           targetListId = mappedList.id;
           targetListName = mappedList.name;
         }
@@ -1271,38 +1327,33 @@ class SyncService {
         inWord.state = inWord.state == 4 ? WordLearningState.mastered.value : inWord.state;
         if (inWord.state == WordLearningState.mastered.value) {
           inWord.nextReviewDate = null;
+          if (inWord.stability >= 30000) {
+            inWord.stability = 0.0;
+          }
         }
         inWord.wordListId = targetListId;
         inWord.wordListName = targetListName;
         inWord.isInList = targetListId != null;
-        final newId = await _db.insertWord(inWord);
-        inWord.id = newId;
-        localWordMap[key] = inWord;
-        affectedWordIds.add(newId);
-        insertedWords++;
+        await txn.delete('sync_tombstones', where: 'entityType = ? AND entityKey = ?', whereArgs: ['word', key]);
+        final newId = await txn.insert('words', inWord.toMap());
+        if (newId > 0) {
+          inWord.id = newId;
+          localWordMap[key] = inWord;
+          affectedWordIds.add(newId);
+          insertedWords++;
+        }
       }
     }
-
     // 3. 增量合并或原地更新复习日志（按 wordId + 自然日 yyyyMMdd 唯一归并）
     final incomingLogs = (data['reviewLogs'] as List? ?? [])
         .map((item) => ReviewLog.fromMap(item as Map<String, dynamic>))
         .toList();
 
-    if (isAuthoritativeEpoch) {
-      // 权威纪元恢复：清空本地残留的所有非快照复习日志，严格保证日志与电脑端快照 1:1 完全一致！
-      final db = await _db.database;
-      await db.delete('review_logs');
-    }
-
     if (incomingLogs.isNotEmpty) {
-      final refreshedWords = await _db.getAllWords();
+      final refreshedWords = await words();
       final wordIdMap = {for (var w in refreshedWords) w.text.trim().toLowerCase(): w.id};
-      final inWordMap = {for (var w in incomingWords) w.id: w.text.trim().toLowerCase()};
-
-      final localLogs = await _db.getAllReviewLogs();
+      final localLogs = (await txn.query('review_logs')).map(ReviewLog.fromMap);
       final existingLogsByDayKey = <String, ReviewLog>{};
-      final db = await _db.database;
-
       // 先对本地可能存在的同日多条日志做去重清洗
       for (var l in localLogs) {
         final dayKey = '${l.wordId}_${_formatDayKey(l.reviewDate)}';
@@ -1310,112 +1361,101 @@ class SyncService {
         if (prev == null) {
           existingLogsByDayKey[dayKey] = l;
         } else {
-          if (l.reviewDate.isAfter(prev.reviewDate)) {
-            await db.delete('review_logs', where: 'id = ?', whereArgs: [prev.id]);
+          if (_compareLog(l, prev) > 0) {
+            await txn.delete('review_logs', where: 'id = ?', whereArgs: [prev.id]);
             existingLogsByDayKey[dayKey] = l;
           } else {
-            await db.delete('review_logs', where: 'id = ?', whereArgs: [l.id]);
+            await txn.delete('review_logs', where: 'id = ?', whereArgs: [l.id]);
           }
         }
       }
 
-      await db.transaction((txn) async {
-        for (var log in incomingLogs) {
-          final wordTextKey = (log.wordText != null && log.wordText!.trim().isNotEmpty)
-              ? log.wordText!.trim().toLowerCase()
-              : inWordMap[log.wordId];
-          if (wordTextKey != null) {
-            if (deletedWordTimes.containsKey(wordTextKey)) continue;
+      for (var log in incomingLogs) {
+        final wordTextKey = (log.wordText != null && log.wordText!.trim().isNotEmpty)
+            ? log.wordText!.trim().toLowerCase()
+            : inWordMap[log.wordId];
+        if (wordTextKey != null) {
+          if (deletedWordTimes.containsKey(wordTextKey)) continue;
 
-            final localLogDate = log.reviewDate.toLocal();
-            log.reviewDate = localLogDate;
-            final timeStr = _formatTimeKey(localLogDate);
-            final dayStr = _formatDayKey(localLogDate);
-            final logTombKey = '${wordTextKey}_$timeStr';
-            // 如果该 log 已被撤销删除，忽略！
-            if (deletedLogKeys.contains(logTombKey)) continue;
+          final localLogDate = log.reviewDate.toLocal();
+          log.reviewDate = localLogDate;
+          final timeStr = _formatTimeKey(localLogDate);
+          final dayStr = _formatDayKey(localLogDate);
+          final logTombKey = '${wordTextKey}_$timeStr';
+          // 如果该 log 已被撤销删除，忽略！
+          final removedAt = deletedLogTimes[logTombKey];
+          if (removedAt != null &&
+              (log.revisedAt ?? localLogDate).millisecondsSinceEpoch <= removedAt.millisecondsSinceEpoch) {
+            continue;
+          }
 
-            if (wordIdMap.containsKey(wordTextKey)) {
-              final localWordId = wordIdMap[wordTextKey]!;
-              final dayKey = '${localWordId}_$dayStr';
-              final existingLog = existingLogsByDayKey[dayKey];
-              if (existingLog == null) {
-                log.wordId = localWordId;
-                log.id = 0;
-                final insertedId = await txn.insert('review_logs', log.toMap());
-                log.id = insertedId;
-                existingLogsByDayKey[dayKey] = log;
-                affectedWordIds.add(localWordId);
-                syncedLogs++;
-              } else {
-                // 同一自然日已存在打卡记录：以较新时间戳为准原地更新参数，严禁伪造删除墓碑
-                if (localLogDate.isAfter(existingLog.reviewDate) ||
-                    (localLogDate.isAtSameMomentAs(existingLog.reviewDate) &&
-                        (existingLog.rating != log.rating ||
-                            (log.stability > 0 && (existingLog.stability - log.stability).abs() > 0.0001) ||
-                            (log.difficulty > 0 && (existingLog.difficulty - log.difficulty).abs() > 0.0001)))) {
-                  await txn.update(
-                    'review_logs',
-                    {
-                      'reviewDate': localLogDate.toIso8601String(),
-                      'rating': log.rating,
-                      if (log.state > 0) 'state': log.state,
-                      if (log.stability > 0) 'stability': log.stability,
-                      if (log.difficulty > 0) 'difficulty': log.difficulty,
-                      'stabilityBefore': log.stabilityBefore,
-                      'difficultyBefore': log.difficultyBefore,
-                      'elapsedDays': log.elapsedDays,
-                      if (log.scheduledDays > 0) 'scheduledDays': log.scheduledDays,
-                    },
-                    where: 'id = ?',
-                    whereArgs: [existingLog.id],
-                  );
-                  existingLog.reviewDate = localLogDate;
-                  existingLog.rating = log.rating;
-                  if (log.state > 0) existingLog.state = log.state;
-                  if (log.stability > 0) existingLog.stability = log.stability;
-                  if (log.difficulty > 0) existingLog.difficulty = log.difficulty;
-                  existingLog.stabilityBefore = log.stabilityBefore;
-                  existingLog.difficultyBefore = log.difficultyBefore;
-                  existingLog.elapsedDays = log.elapsedDays;
-                  if (log.scheduledDays > 0) existingLog.scheduledDays = log.scheduledDays;
-                  affectedWordIds.add(localWordId);
-                }
+          if (wordIdMap.containsKey(wordTextKey)) {
+            final localWordId = wordIdMap[wordTextKey]!;
+            final dayKey = '${localWordId}_$dayStr';
+            final existingLog = existingLogsByDayKey[dayKey];
+            if (existingLog == null) {
+              log.wordId = localWordId;
+              log.id = 0;
+              final insertedId = await txn.insert('review_logs', log.toMap());
+              log.id = insertedId;
+              existingLogsByDayKey[dayKey] = log;
+              affectedWordIds.add(localWordId);
+              syncedLogs++;
+            } else {
+              final legacy = legacyVersions[wordTextKey];
+              if (log.revisedAt == null &&
+                  legacy != null &&
+                  log.rating != existingLog.rating &&
+                  existingLog.reviewDate == localLogDate &&
+                  legacy.isAfter(localLogDate) &&
+                  !(existingLog.revisedAt?.isAfter(existingLog.reviewDate) ?? false)) {
+                log.revisedAt = legacy;
               }
+              if (_compareLog(log, existingLog) <= 0) continue;
+              log.id = existingLog.id;
+              log.wordId = localWordId;
+              await txn.update('review_logs', log.toMap(), where: 'id = ?', whereArgs: [log.id]);
+              existingLogsByDayKey[dayKey] = log;
+              correctedIds.add(localWordId);
+              affectedWordIds.add(localWordId);
+              syncedLogs++;
             }
           }
         }
-      });
+      }
     }
-
-    // 4. 重放并对齐 FSRS 状态 (根据日志与自然日排期回溯)
-    // 性能关键优化：仅对本批次变动所波及的生词 (affectedWordIds) 进行回溯，彻底消除全库成千上万次 SQLite 查询卡顿
-    // 若为权威纪元恢复 (isAuthoritativeEpoch)，单词与日志已精准 1:1 采纳电脑快照权威值，无需再次重放模拟
-    if (!isAuthoritativeEpoch) {
-      final db = await _db.database;
-      final List<Word> targetWords;
-      if (forceFull) {
-        targetWords = await _db.getAllWords();
-      } else if (affectedWordIds.isNotEmpty) {
-        targetWords = await _db.getWordsByIds(affectedWordIds.toList());
-      } else {
-        targetWords = const <Word>[];
+    // 仅重放受影响单词。所有读取与前面的写入共用一个事务。
+    final targetWords = localWordMap.values.where((word) => forceFull || affectedWordIds.contains(word.id)).toList();
+    if (targetWords.isNotEmpty) {
+      final logsByWordId = <int, List<ReviewLog>>{};
+      final targetIds = targetWords.map((w) => w.id).where((id) => id > 0).toList();
+      for (var i = 0; i < targetIds.length; i += 500) {
+        final chunk = targetIds.sublist(i, min(i + 500, targetIds.length));
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final rows = await txn.query(
+          'review_logs',
+          where: 'wordId IN ($placeholders)',
+          whereArgs: chunk,
+          orderBy: 'reviewDate ASC',
+        );
+        for (final m in rows) {
+          final rl = ReviewLog.fromMap(m);
+          logsByWordId.putIfAbsent(rl.wordId, () => []).add(rl);
+        }
       }
 
       for (final w in targetWords) {
-        final logsData = await db.query(
-          'review_logs',
-          where: 'wordId = ?',
-          whereArgs: [w.id],
-          orderBy: 'reviewDate ASC',
-        );
-        final wordLogs = logsData.map((m) => ReviewLog.fromMap(m)).toList();
+        final wordLogs = logsByWordId[w.id] ?? const <ReviewLog>[];
 
         // 按自然日再次确保唯一
         final dedupedLogs = <ReviewLog>[];
         for (final l in wordLogs) {
           if (dedupedLogs.isNotEmpty && _formatDayKey(dedupedLogs.last.reviewDate) == _formatDayKey(l.reviewDate)) {
-            await db.delete('review_logs', where: 'id = ?', whereArgs: [dedupedLogs.last.id]);
+            if (_compareLog(l, dedupedLogs.last) <= 0) {
+              await txn.delete('review_logs', where: 'id = ?', whereArgs: [l.id]);
+              continue;
+            }
+            await txn.delete('review_logs', where: 'id = ?', whereArgs: [dedupedLogs.last.id]);
             dedupedLogs[dedupedLogs.length - 1] = l;
           } else {
             dedupedLogs.add(l);
@@ -1425,7 +1465,9 @@ class SyncService {
         // 如果没有任何打卡日志，跳过重演；只要拥有日志，无论当前 state 是什么都必须参与自愈校验
         if (dedupedLogs.isEmpty) continue;
 
-        bool needsReplay = w.reps != dedupedLogs.length ||
+        bool needsReplay =
+            correctedIds.contains(w.id) ||
+            w.reps != dedupedLogs.length ||
             w.state == WordLearningState.newWord.value ||
             w.lapses != dedupedLogs.where((l) => l.rating == 1).length;
         if (!needsReplay && dedupedLogs.length > 1) {
@@ -1438,20 +1480,15 @@ class SyncService {
         }
         if (!needsReplay && dedupedLogs.isNotEmpty) {
           final lastLog = dedupedLogs.last;
-          if ((w.stability - lastLog.stability).abs() > 0.01 ||
-              (w.difficulty - lastLog.difficulty).abs() > 0.01) {
+          if ((w.stability - lastLog.stability).abs() > 0.01 || (w.difficulty - lastLog.difficulty).abs() > 0.01) {
             needsReplay = true;
           }
         }
 
         if (needsReplay) {
-          final simWord = Word(
-            id: w.id,
-            text: w.text,
-            createdAt: w.createdAt,
-            state: WordLearningState.newWord.value,
-          );
+          final simWord = Word(id: w.id, text: w.text, createdAt: w.createdAt, state: WordLearningState.newWord.value);
           for (final rl in dedupedLogs) {
+            final int preState = simWord.state;
             final preS = simWord.stability;
             final preD = simWord.difficulty;
             final int elapsed = simWord.lastReviewDate != null
@@ -1471,10 +1508,10 @@ class SyncService {
               simWord.state = (simWord.reps < 2) ? WordLearningState.learning.value : WordLearningState.review.value;
             }
 
-            await db.update(
+            await txn.update(
               'review_logs',
               {
-                'state': simWord.state,
+                'state': preState,
                 'stability': res.newStability,
                 'difficulty': res.newDifficulty,
                 'stabilityBefore': preS,
@@ -1492,33 +1529,47 @@ class SyncService {
           w.reps = simWord.reps;
           w.lapses = simWord.lapses;
           w.lastReviewDate = simWord.lastReviewDate;
-          w.stateUpdatedAt = simWord.lastReviewDate ?? DateTime.now();
+          for (final log in dedupedLogs) {
+            final revision = log.revisedAt ?? log.reviewDate;
+            if (revision.isAfter(w.stateUpdatedAt)) w.stateUpdatedAt = revision;
+          }
           if (w.state == WordLearningState.mastered.value) {
             w.nextReviewDate = null;
           } else {
             w.state = simWord.state;
             w.nextReviewDate = simWord.nextReviewDate;
           }
-          await _db.updateWord(w);
+          await txn.update('words', w.toMap(), where: 'id = ?', whereArgs: [w.id]);
         } else if (w.state == WordLearningState.mastered.value && w.nextReviewDate != null) {
           w.nextReviewDate = null;
-          await _db.updateWord(w);
+          await txn.update('words', w.toMap(), where: 'id = ?', whereArgs: [w.id]);
         }
       }
     }
 
-    // 5. 清理超过 90 天的过期墓碑
-    await _db.cleanupExpiredTombstones(retentionDays: 90);
-    if (isAuthoritativeEpoch) {
-      await _db.clearTombstones();
-    }
-
+    final changed = await changes() != before;
+    await txn.delete(
+      'sync_tombstones',
+      where: 'deletedAt < ?',
+      whereArgs: [DateTime.now().subtract(const Duration(days: 90)).toIso8601String()],
+    );
     return SyncReport(
+      contentChanged: changed,
       syncedLists: syncedLists,
       insertedWords: insertedWords,
       updatedWords: updatedWords,
       syncedLogs: syncedLogs,
     );
+  }
+
+  // 两端使用相同的毫秒版本、事件时间和确定性平局规则。
+  int _compareLog(ReviewLog left, ReviewLog right) {
+    final revision = (left.revisedAt ?? left.reviewDate).millisecondsSinceEpoch.compareTo(
+      (right.revisedAt ?? right.reviewDate).millisecondsSinceEpoch,
+    );
+    if (revision != 0) return revision;
+    final event = left.reviewDate.millisecondsSinceEpoch.compareTo(right.reviewDate.millisecondsSinceEpoch);
+    return event != 0 ? event : right.rating.compareTo(left.rating);
   }
 
   /// 释放相关流监听、定时器与网络连接
@@ -1531,21 +1582,27 @@ class SyncService {
   }
 }
 
+class _EpochChanged implements Exception {
+  final String epoch;
+  _EpochChanged(this.epoch);
+}
+
 class SyncReport {
   final int syncedLists;
   final int insertedWords;
   final int updatedWords;
   final int syncedLogs;
+  final bool contentChanged;
 
   SyncReport({
     required this.syncedLists,
     required this.insertedWords,
     required this.updatedWords,
     required this.syncedLogs,
+    this.contentChanged = false,
   });
 
-  bool get hasChanges => syncedLists > 0 || insertedWords > 0 || updatedWords > 0 || syncedLogs > 0;
+  bool get hasChanges => contentChanged || syncedLists > 0 || insertedWords > 0 || updatedWords > 0 || syncedLogs > 0;
 
-  String get summary =>
-      '同步完成！词单: $syncedLists 个，新词: $insertedWords 个，更新进度: $updatedWords 个，打卡日志: $syncedLogs 条';
+  String get summary => '同步完成！词单: $syncedLists 个，新词: $insertedWords 个，更新进度: $updatedWords 个，打卡日志: $syncedLogs 条';
 }

@@ -31,7 +31,7 @@ namespace NihongoVocab.Installer
     public partial class MainWindow : Window
     {
         // ─── 常量与元数据 ────────────────────────────────────────────────────────
-        private static readonly string NewVersion = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.5.3";
+        private static readonly string NewVersion = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.6.3";
         private const string RegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tampo";
 
         // ─── 字段 ────────────────────────────────────────────────────────────────
@@ -288,17 +288,26 @@ namespace NihongoVocab.Installer
                 return false;
             }
 
-            // 仅关闭当前安装目录内的程序，避免误关同名的其他应用。
+            // 关闭正在运行的安装目标目录与既有安装目录内的程序，避免误关同名的其他应用。
+            var candidateDirs = new List<string>();
             if (!string.IsNullOrWhiteSpace(_targetDirectory) && Directory.Exists(_targetDirectory))
+                candidateDirs.Add(Path.GetFullPath(_targetDirectory).TrimEnd('\\', '/') + Path.DirectorySeparatorChar);
+            if (!string.IsNullOrWhiteSpace(_existingInstallPath) && Directory.Exists(_existingInstallPath))
             {
-                string normTargetDir = Path.GetFullPath(_targetDirectory).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                string normExisting = Path.GetFullPath(_existingInstallPath).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                if (!candidateDirs.Any(d => string.Equals(d, normExisting, StringComparison.OrdinalIgnoreCase)))
+                    candidateDirs.Add(normExisting);
+            }
+
+            if (candidateDirs.Count > 0)
+            {
                 foreach (var p in Process.GetProcesses())
                 {
                     try
                     {
                         string? modulePath = p.MainModule?.FileName;
                         if (!string.IsNullOrEmpty(modulePath) &&
-                            modulePath.StartsWith(normTargetDir, StringComparison.OrdinalIgnoreCase))
+                            candidateDirs.Any(dir => modulePath.StartsWith(dir, StringComparison.OrdinalIgnoreCase)))
                         {
                             if (AddProcess(p)) continue;
                         }
@@ -447,10 +456,13 @@ namespace NihongoVocab.Installer
                 stagingDirectory = null;
 
                 UpdateProgress(80, _loc.StatusConfiguring);
-                using var currentProcess = Process.GetCurrentProcess();
-                string selfExe = currentProcess.MainModule?.FileName ?? "";
                 string uninstallExe = Path.Combine(_targetDirectory, "Uninstall.exe");
-                if (File.Exists(selfExe)) File.Copy(selfExe, uninstallExe, overwrite: true);
+                if (!File.Exists(uninstallExe))
+                {
+                    using var currentProcess = Process.GetCurrentProcess();
+                    string selfExe = currentProcess.MainModule?.FileName ?? "";
+                    if (File.Exists(selfExe)) File.Copy(selfExe, uninstallExe, overwrite: false);
+                }
 
                 UpdateProgress(88, _loc.StatusConfiguring);
                 string mainExe = Path.Combine(_targetDirectory, "Tampo.exe");

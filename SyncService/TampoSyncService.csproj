@@ -8,10 +8,10 @@
     <RootNamespace>NihongoVocab.SyncService</RootNamespace>
     <ApplicationIcon>..\Assets\AppIcon.ico</ApplicationIcon>
 
-    <!-- 版本号定义 (对齐 1.5.3) -->
-    <Version>1.5.3</Version>
-    <AssemblyVersion>1.5.3.0</AssemblyVersion>
-    <FileVersion>1.5.3.0</FileVersion>
+    <!-- 版本号定义，与桌面端和安装器保持一致 -->
+    <Version>1.6.3</Version>
+    <AssemblyVersion>1.6.3.0</AssemblyVersion>
+    <FileVersion>1.6.3.0</FileVersion>
     <Product>Tampo Sync Service</Product>
     <Company>taketo</Company>
 
@@ -57,6 +57,7 @@
 
     <!-- 链接共享基础服务层 -->
     <Compile Include="..\Services\DatabaseService.cs" Link="Services\DatabaseService.cs" />
+    <Compile Include="..\Services\SyncMergeEngine.cs" Link="Services\SyncMergeEngine.cs" />
     <Compile Include="..\Services\CrossProcessEventHelper.cs" Link="Services\CrossProcessEventHelper.cs" />
     <Compile Include="..\Services\CrossProcessEventListener.cs" Link="Services\CrossProcessEventListener.cs" />
     <Compile Include="..\Services\CrashLogger.cs" Link="Services\CrashLogger.cs" />

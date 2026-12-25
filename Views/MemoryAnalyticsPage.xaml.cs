@@ -24,8 +24,16 @@ namespace NihongoVocab.Views
             ViewModel = App.GetService<MemoryAnalyticsViewModel>();
             this.DataContext = ViewModel;
 
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
-            this.Loaded += (s, e) => UpdateLocalizedStrings();
+            this.Loaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+                UpdateLocalizedStrings();
+            };
+            this.Unloaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+            };
             UpdateLocalizedStrings();
         }
 
@@ -88,6 +96,7 @@ namespace NihongoVocab.Views
                 if (props.IsMiddleButtonPressed)
                 {
                     e.Handled = true;
+                    if (MiddleClickLookupService.TryOpen(word.Text)) return;
                     CopyWordToClipboard(word.Text);
                     return;
                 }
@@ -235,6 +244,7 @@ namespace NihongoVocab.Views
                                 if (ptProps.IsMiddleButtonPressed)
                                 {
                                     e.Handled = true;
+                                    if (MiddleClickLookupService.TryOpen(targetWord.Text)) return;
                                     CopyWordToClipboard(targetWord.Text);
                                     return;
                                 }

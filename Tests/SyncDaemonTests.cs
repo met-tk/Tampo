@@ -58,35 +58,57 @@ namespace NihongoVocab.Tests
         {
             if (!OperatingSystem.IsWindows()) return;
 
-            var controller = new SyncServiceController();
-
-            // 1. 启用开机自启
-            bool setSuccess = controller.SetAutostart(true);
-            Assert.True(setSuccess, "SetAutostart(true) 应该成功执行");
-            Assert.True(controller.IsAutostartEnabled(), "IsAutostartEnabled() 应该返回 true");
-
-            // 2. 直接读取底层 Windows 注册表验证双引号包裹（防空格截断漏洞）
-            using (var key = Registry.CurrentUser.OpenSubKey(SyncServiceController.AutostartRegistryKey, false))
+            string testRegistryKey = $@"Software\TampoTests\Run_{Guid.NewGuid():N}";
+            const string testValueName = "TampoSyncServiceTest";
+            try
             {
-                Assert.NotNull(key);
-                object? val = key.GetValue(SyncServiceController.AutostartValueName);
-                Assert.NotNull(val);
-                string cmd = val.ToString()!;
-                Assert.StartsWith("\"", cmd);
-                Assert.EndsWith("\"", cmd);
-                Assert.Contains("TampoSyncService.exe", cmd);
+                using (Registry.CurrentUser.CreateSubKey(testRegistryKey)) { }
+
+                var controller = new SyncServiceController(
+                    autostartRegistryKey: testRegistryKey,
+                    autostartValueName: testValueName);
+
+                // 1. 启用开机自启
+                bool setSuccess = controller.SetAutostart(true);
+                Assert.True(setSuccess, "SetAutostart(true) 应该成功执行");
+                Assert.True(controller.IsAutostartEnabled(), "IsAutostartEnabled() 应该返回 true");
+
+                // 2. 直接读取隔离测试注册表项验证双引号包裹（防空格截断漏洞）
+                using (var key = Registry.CurrentUser.OpenSubKey(testRegistryKey, false))
+                {
+                    Assert.NotNull(key);
+                    object? val = key.GetValue(testValueName);
+                    Assert.NotNull(val);
+                    string cmd = val.ToString()!;
+                    Assert.StartsWith("\"", cmd);
+                    Assert.EndsWith("\"", cmd);
+                    Assert.Contains("TampoSyncService.exe", cmd);
+                }
+
+                // 3. 关闭开机自启
+                bool removeSuccess = controller.SetAutostart(false);
+                Assert.True(removeSuccess, "SetAutostart(false) 应该成功执行");
+                Assert.False(controller.IsAutostartEnabled(), "IsAutostartEnabled() 应该返回 false");
+
+                using (var key = Registry.CurrentUser.OpenSubKey(testRegistryKey, false))
+                {
+                    Assert.NotNull(key);
+                    object? val = key.GetValue(testValueName);
+                    Assert.Null(val);
+                }
             }
-
-            // 3. 关闭开机自启
-            bool removeSuccess = controller.SetAutostart(false);
-            Assert.True(removeSuccess, "SetAutostart(false) 应该成功执行");
-            Assert.False(controller.IsAutostartEnabled(), "IsAutostartEnabled() 应该返回 false");
-
-            using (var key = Registry.CurrentUser.OpenSubKey(SyncServiceController.AutostartRegistryKey, false))
+            finally
             {
-                Assert.NotNull(key);
-                object? val = key.GetValue(SyncServiceController.AutostartValueName);
-                Assert.Null(val);
+                try
+                {
+                    Registry.CurrentUser.DeleteSubKeyTree(testRegistryKey, throwOnMissingSubKey: false);
+                    using var parent = Registry.CurrentUser.OpenSubKey(@"Software\TampoTests", writable: false);
+                    if (parent != null && parent.SubKeyCount == 0 && parent.ValueCount == 0)
+                    {
+                        Registry.CurrentUser.DeleteSubKeyTree(@"Software\TampoTests", throwOnMissingSubKey: false);
+                    }
+                }
+                catch { }
             }
         }
 
@@ -101,7 +123,7 @@ namespace NihongoVocab.Tests
             {
                 status = "ok",
                 service = "TampoSyncService",
-                version = "1.5.3",
+                version = "1.6.3",
                 name = "DESKTOP-TEST"
             };
 
@@ -111,7 +133,7 @@ namespace NihongoVocab.Tests
 
             Assert.Equal("ok", root.GetProperty("status").GetString());
             Assert.Equal("TampoSyncService", root.GetProperty("service").GetString());
-            Assert.Equal("1.5.3", root.GetProperty("version").GetString());
+            Assert.Equal("1.6.3", root.GetProperty("version").GetString());
             Assert.Equal("DESKTOP-TEST", root.GetProperty("name").GetString());
         }
 
@@ -388,7 +410,7 @@ namespace NihongoVocab.Tests
 
             Assert.Equal("ok", root.GetProperty("status").GetString());
             Assert.Equal("TampoSyncService", root.GetProperty("service").GetString());
-            Assert.Equal("1.5.3", root.GetProperty("version").GetString());
+            Assert.Equal("1.6.3", root.GetProperty("version").GetString());
             Assert.False(string.IsNullOrWhiteSpace(root.GetProperty("name").GetString()), "主机名称不能为空");
 
             // 3. 停止服务并验证运行状态
@@ -652,6 +674,55 @@ namespace NihongoVocab.Tests
             var refreshed = await db.GetWordByIdAsync(word.Id);
             Assert.NotNull(refreshed);
             Assert.True(refreshed.StateUpdatedAt >= DateTime.UtcNow.AddMinutes(-1));
+        }
+
+        [Fact]
+        public void HttpSyncServer_ExtractAuthToken_IgnoresQueryTokenAndReadsHeadersOnly()
+        {
+            var emptyHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Assert.Null(HttpSyncServer.ExtractAuthToken(emptyHeaders, "token=secret_query_token"));
+
+            var bearerHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Authorization"] = "Bearer header_bearer_token"
+            };
+            Assert.Equal("header_bearer_token", HttpSyncServer.ExtractAuthToken(bearerHeaders, null));
+
+            var syncHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["X-Sync-Token"] = "header_sync_token"
+            };
+            Assert.Equal("header_sync_token", HttpSyncServer.ExtractAuthToken(syncHeaders, "token=ignored"));
+        }
+
+        [Fact]
+        public async Task HttpSyncServer_RejectsOptionsAndOriginHeader_WithoutWildcardCors()
+        {
+            string dbPath = CreateTempDbPath();
+            var db = new DatabaseService(dbPath);
+            await db.InitializeAsync();
+
+            using var shutdownCts = new CancellationTokenSource();
+            int testPort = GetAvailablePort(52095);
+            using var server = new HttpSyncServer(db, shutdownCts, testPort);
+            server.Start();
+
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+            var pingRes = await client.GetAsync($"http://127.0.0.1:{testPort}/api/ping");
+            Assert.Equal(HttpStatusCode.OK, pingRes.StatusCode);
+            Assert.False(pingRes.Headers.Contains("Access-Control-Allow-Origin"));
+
+            using var optReq = new HttpRequestMessage(HttpMethod.Options, $"http://127.0.0.1:{testPort}/api/ping");
+            var optRes = await client.SendAsync(optReq);
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, optRes.StatusCode);
+
+            using var originReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{testPort}/api/ping");
+            originReq.Headers.Add("Origin", "https://evil.example");
+            var originRes = await client.SendAsync(originReq);
+            Assert.Equal(HttpStatusCode.Forbidden, originRes.StatusCode);
+
+            server.Stop();
         }
 
         #endregion

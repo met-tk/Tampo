@@ -36,13 +36,22 @@ namespace NihongoVocab.Views
             MenuReimportTodayItem.Click += MenuReimportToday_Click;
             MenuDeleteWordsItem.Click += MenuDeleteWords_Click;
 
-            LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+            this.Loaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
+                UpdateLocalizedStrings();
+            };
+            this.Unloaded += (s, e) =>
+            {
+                LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+            };
             UpdateLocalizedStrings();
         }
 
         private void OnLanguageChanged(object? sender, EventArgs e)
         {
-            UpdateLocalizedStrings();
+            DispatcherQueue.TryEnqueue(UpdateLocalizedStrings);
         }
 
         private void UpdateLocalizedStrings()
@@ -298,6 +307,11 @@ namespace NihongoVocab.Views
             {
                 if (ptr.Properties.IsMiddleButtonPressed)
                 {
+                    if (MiddleClickLookupService.TryOpen(word.Text))
+                    {
+                        e.Handled = true;
+                        return;
+                    }
                     ClipboardHelper.CopyText(word.Text);
                     e.Handled = true;
                     return;

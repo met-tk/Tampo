@@ -13,9 +13,12 @@ namespace NihongoVocab.Installer
     {
         private string _appDirectory;
         private readonly bool _isTempRunner;
+        private readonly bool _isQuiet;
+        private readonly bool _keepDataQuiet;
         private readonly InstallerLocalization _loc;
+        private bool _tempCleanupScheduled;
 
-        public UninstallWindow()
+        public UninstallWindow(bool isQuiet = false)
         {
             _loc = InstallerLocalization.Current;
             this.DataContext = _loc;
@@ -23,12 +26,22 @@ namespace NihongoVocab.Installer
             string[] args = Environment.GetCommandLineArgs();
             string? passedTargetDir = null;
             bool isRunner = false;
+            bool quietFlag = isQuiet;
+            bool keepDataFlag = false;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].Equals("--temp-runner", StringComparison.OrdinalIgnoreCase))
                 {
                     isRunner = true;
+                }
+                else if (args[i].Equals("--quiet", StringComparison.OrdinalIgnoreCase))
+                {
+                    quietFlag = true;
+                }
+                else if (args[i].Equals("--keep-data", StringComparison.OrdinalIgnoreCase))
+                {
+                    keepDataFlag = true;
                 }
                 else if (args[i].Equals("--target-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
@@ -37,6 +50,8 @@ namespace NihongoVocab.Installer
             }
 
             _isTempRunner = isRunner;
+            _isQuiet = quietFlag;
+            _keepDataQuiet = keepDataFlag;
             string currentBaseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
 
             if (!string.IsNullOrEmpty(passedTargetDir) && Directory.Exists(passedTargetDir))
@@ -71,6 +86,8 @@ namespace NihongoVocab.Installer
                         };
                         psi.ArgumentList.Add("--uninstall");
                         psi.ArgumentList.Add("--temp-runner");
+                        if (_isQuiet) psi.ArgumentList.Add("--quiet");
+                        if (_keepDataQuiet) psi.ArgumentList.Add("--keep-data");
                         psi.ArgumentList.Add("--target-dir");
                         psi.ArgumentList.Add(_appDirectory);
                         Process.Start(psi);
@@ -86,7 +103,18 @@ namespace NihongoVocab.Installer
                 }
             }
 
-            InitializeComponent();
+            if (!_isQuiet)
+            {
+                InitializeComponent();
+                this.Closed += (_, _) => ScheduleTempRunnerCleanup();
+            }
+        }
+
+        public async void RunQuietAndShutdown()
+        {
+            var result = await Task.Run(() => PerformUninstall(_keepDataQuiet));
+            ScheduleTempRunnerCleanup();
+            Application.Current?.Shutdown(result.Success ? 0 : 1);
         }
 
         private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -209,11 +237,13 @@ namespace NihongoVocab.Installer
                     catch { cleanupIncomplete = true; }
                 }
 
-                // 只有程序目录确实移除后，才注销卸载项，便于失败时重试。
+                // 只有程序目录确实移除后，才注销卸载项与开机自启项，便于失败时重试。
                 try
                 {
                     Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tampo", throwOnMissingSubKey: false);
                     Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\NihongoVocab", throwOnMissingSubKey: false);
+                    using var runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                    runKey?.DeleteValue("TampoSyncService", throwOnMissingValue: false);
                 }
                 catch { cleanupIncomplete = true; }
 
@@ -333,6 +363,7 @@ namespace NihongoVocab.Installer
 
         private void UpdateProgress(int percent, string status)
         {
+            if (_isQuiet) return;
             Dispatcher.Invoke(() =>
             {
                 UninstallProgressBar.Value = percent;
@@ -340,44 +371,47 @@ namespace NihongoVocab.Installer
             });
         }
 
-        private void FinishButton_Click(object sender, RoutedEventArgs e)
+        private void ScheduleTempRunnerCleanup()
         {
-            // 如果是在 TempRunner 中运行，安排在进程退出后清理临时沙箱
-            if (_isTempRunner)
+            if (!_isTempRunner || _tempCleanupScheduled) return;
+            _tempCleanupScheduled = true;
+
+            try
             {
-                try
+                string currentTempDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
+                string fullTempDir = Path.GetFullPath(currentTempDir);
+                string leaf = Path.GetFileName(fullTempDir);
+                bool isOwnTempDir = string.Equals(Path.GetDirectoryName(fullTempDir), tempRoot, StringComparison.OrdinalIgnoreCase) &&
+                    leaf.StartsWith("Tampo_Uninstall_", StringComparison.Ordinal) &&
+                    Guid.TryParseExact(leaf.Substring("Tampo_Uninstall_".Length), "N", out _) &&
+                    File.Exists(Path.Combine(fullTempDir, "UninstallRunner.exe"));
+                if (isOwnTempDir)
                 {
-                    string currentTempDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
-                    string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
-                    string fullTempDir = Path.GetFullPath(currentTempDir);
-                    string leaf = Path.GetFileName(fullTempDir);
-                    bool isOwnTempDir = string.Equals(Path.GetDirectoryName(fullTempDir), tempRoot, StringComparison.OrdinalIgnoreCase) &&
-                        leaf.StartsWith("Tampo_Uninstall_", StringComparison.Ordinal) &&
-                        Guid.TryParseExact(leaf.Substring("Tampo_Uninstall_".Length), "N", out _) &&
-                        File.Exists(Path.Combine(fullTempDir, "UninstallRunner.exe"));
-                    if (isOwnTempDir)
-                    {
-                        string tempBat = Path.Combine(Path.GetTempPath(), $"clean_{Guid.NewGuid():N}.bat");
-                        string script = $@"@echo off
+                    string tempBat = Path.Combine(Path.GetTempPath(), $"clean_{Guid.NewGuid():N}.bat");
+                    string script = $@"@echo off
 chcp 65001 >nul
 ping 127.0.0.1 -n 2 >nul
 rd /s /q ""{fullTempDir}""
 del ""%~f0""
 ";
-                        File.WriteAllText(tempBat, script, new System.Text.UTF8Encoding(false));
-                        Process.Start(new ProcessStartInfo
-                        {
-                            FileName = "cmd.exe",
-                            Arguments = $"/c \"\"{tempBat}\"\"",
-                            CreateNoWindow = true,
-                            UseShellExecute = false,
-                            WindowStyle = ProcessWindowStyle.Hidden
-                        });
-                    }
+                    File.WriteAllText(tempBat, script, new System.Text.UTF8Encoding(false));
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c \"\"{tempBat}\"\"",
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    });
                 }
-                catch { }
             }
+            catch { }
+        }
 
+        private void FinishButton_Click(object sender, RoutedEventArgs e)
+        {
+            ScheduleTempRunnerCleanup();
             this.Close();
         }
     }

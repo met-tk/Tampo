@@ -41,6 +41,21 @@ namespace NihongoVocab.ViewModels
             };
         }
 
+        public void ReloadFromPreferences()
+        {
+            var pref = UserPreferenceService.Instance;
+            string savedTheme = pref.Get("App_Theme", "Default");
+            if (Enum.TryParse<ElementTheme>(savedTheme, out var parsedTheme))
+            {
+                CurrentTheme = parsedTheme;
+            }
+
+            int rollover = Math.Clamp(pref.GetInt("App_DayRolloverHour", 4), 0, 6);
+            DayRolloverHour = rollover;
+            FsrsEngine.DayRolloverHour = rollover;
+            CurrentLanguage = LocalizationService.Instance.CurrentLanguage;
+        }
+
         public void SetLanguage(string langTag)
         {
             CurrentLanguage = langTag;

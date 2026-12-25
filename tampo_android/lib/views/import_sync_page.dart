@@ -36,6 +36,7 @@ class _ImportSyncPageState extends State<ImportSyncPage> with SingleTickerProvid
   List<String> _cleanedWords = [];
   bool _isImporting = false;
   Timer? _debounceTimer;
+  String _lastSourceText = '';
 
   // 同步状态与自动保存
   final TextEditingController _hostCtrl = TextEditingController(text: '192.168.1.');
@@ -216,6 +217,9 @@ class _ImportSyncPageState extends State<ImportSyncPage> with SingleTickerProvid
   }
 
   void _onTextChanged() {
+    final current = _importTextCtrl.text;
+    if (current == _lastSourceText) return;
+    _lastSourceText = current;
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 160), () {
       _runCleansing();
@@ -395,69 +399,73 @@ class _ImportSyncPageState extends State<ImportSyncPage> with SingleTickerProvid
     final nameCtrl = TextEditingController();
     final descCtrl = TextEditingController();
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('保存为清洗预设'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('将当前自定义正则表达式与过滤规则保存到本地预设库：', style: TextStyle(fontSize: 12, color: Colors.grey)),
-            const SizedBox(height: 12),
-            TextField(
-              controller: nameCtrl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '预设名称',
-                hintText: '如: 我的自定义提取规则',
-                border: OutlineInputBorder(),
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('保存为清洗预设'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('将当前自定义正则表达式与过滤规则保存到本地预设库：', style: TextStyle(fontSize: 12, color: Colors.grey)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameCtrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '预设名称',
+                  hintText: '如: 我的自定义提取规则',
+                  border: OutlineInputBorder(),
+                ),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: descCtrl,
-              decoration: const InputDecoration(
-                labelText: '规则说明 (可选)',
-                hintText: '如: 提取特定括号内的词汇',
-                border: OutlineInputBorder(),
+              const SizedBox(height: 10),
+              TextField(
+                controller: descCtrl,
+                decoration: const InputDecoration(
+                  labelText: '规则说明 (可选)',
+                  hintText: '如: 提取特定括号内的词汇',
+                  border: OutlineInputBorder(),
+                ),
               ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存预设'),
             ),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存预设'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed == true && nameCtrl.text.trim().isNotEmpty) {
-      final saved = await PresetService.saveCustomPreset(
-        name: nameCtrl.text.trim(),
-        pattern: _patternCtrl.text,
-        captureGroupIndex: _captureGroupIndex,
-        isInverseFilter: _isInverseFilter,
-        matchWholeLine: _matchWholeLine,
-        description: descCtrl.text.trim(),
       );
 
-      await _loadAllPresets();
-      setState(() {
-        _selectedPreset = saved;
-      });
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已成功保存预设「${saved.name}」'),
-            behavior: SnackBarBehavior.floating,
-          ),
+      if (confirmed == true && nameCtrl.text.trim().isNotEmpty) {
+        final saved = await PresetService.saveCustomPreset(
+          name: nameCtrl.text.trim(),
+          pattern: _patternCtrl.text,
+          captureGroupIndex: _captureGroupIndex,
+          isInverseFilter: _isInverseFilter,
+          matchWholeLine: _matchWholeLine,
+          description: descCtrl.text.trim(),
         );
+
+        await _loadAllPresets();
+        if (mounted) {
+          setState(() {
+            _selectedPreset = saved;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('已成功保存预设「${saved.name}」'),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
       }
+    } finally {
+      nameCtrl.dispose();
+      descCtrl.dispose();
     }
   }
 

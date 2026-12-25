@@ -9,7 +9,7 @@
     <IsTestProject>true</IsTestProject>
     <TargetName>Tampo.Tests2</TargetName>
     <AssemblyName>Tampo.Tests2</AssemblyName>
-    <Version>1.5.3</Version>
+    <Version>1.6.3</Version>
     <!-- 启用 TAMPO_SYNC_SERVICE 条件编译宏 -->
     <DefineConstants>$(DefineConstants);TAMPO_SYNC_SERVICE</DefineConstants>
   </PropertyGroup>
@@ -37,6 +37,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Models\StudyCardItem.cs" Link="StudyCardItem.cs" />
+    <Compile Include="..\ViewModels\StudyViewModel.cs" Link="StudyViewModel.cs" />
     <Compile Include="..\Models\Word.cs" Link="Word.cs" />
     <Compile Include="..\Models\WordList.cs" Link="WordList.cs" />
     <Compile Include="..\Models\ReviewLog.cs" Link="ReviewLog.cs" />
@@ -50,6 +52,7 @@
     <Compile Include="..\Models\ExportPreset.cs" Link="ExportPreset.cs" />
     <Compile Include="..\Services\ExportPresetManager.cs" Link="ExportPresetManager.cs" />
     <Compile Include="..\Services\DatabaseService.cs" Link="DatabaseService.cs" />
+    <Compile Include="..\Services\SyncMergeEngine.cs" Link="SyncMergeEngine.cs" />
     <Compile Include="..\Services\DataRefreshGate.cs" Link="DataRefreshGate.cs" />
     <Compile Include="..\Services\LanSyncService.cs" Link="LanSyncService.cs" />
     <Compile Include="..\Models\PairedDevice.cs" Link="PairedDevice.cs" />

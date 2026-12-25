@@ -73,6 +73,8 @@
 
             <!-- 顶部操作区：沉浸式模式切换按钮 (纯单色图标，严格无文字标签) -->
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <TextBlock x:Name="StudyWriteError" VerticalAlignment="Center"
+                           Visibility="{x:Bind ViewModel.HasWriteError, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
                 <Button x:Name="ImmersiveButton" Click="ImmersiveButton_Click" Style="{ThemeResource SubtleButtonStyle}"
                         Padding="8,8">
                     <FontIcon x:Name="ImmersiveIcon" Glyph="&#xE740;" FontSize="14"/>
@@ -84,7 +86,7 @@
         <Grid Grid.Row="1">
             <!-- 1. 卡片网格展示容器（当且仅当 Cards.Count > 0 时显示） -->
             <ScrollViewer VerticalScrollBarVisibility="Auto"
-                          Visibility="{x:Bind ViewModel.IsSessionFinished, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                          Visibility="{x:Bind ViewModel.HasReadError, Mode=OneWay, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                 <ItemsRepeater x:Name="CardsRepeater" ItemsSource="{x:Bind ViewModel.Cards}">
                     <ItemsRepeater.Layout>
                         <UniformGridLayout MinItemWidth="170" MinItemHeight="100" MinRowSpacing="16" MinColumnSpacing="16"/>
@@ -150,7 +152,22 @@
                 </ItemsRepeater>
             </ScrollViewer>
 
-            <!-- 2. 会话完成或空词库保护面板 -->
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"
+                        Visibility="{x:Bind ViewModel.HasReadError, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                <TextBlock x:Name="StudyReadError"/>
+                <Button x:Name="RetryStudy" HorizontalAlignment="Center" Click="RetryStudy_Click">
+                    <FontIcon Glyph="&#xE72C;"/>
+                </Button>
+            </StackPanel>
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"
+                        Visibility="{x:Bind ViewModel.IsLibraryEmpty, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
+                <TextBlock x:Name="StudyEmptyText"/>
+                <Button x:Name="ImportWords" HorizontalAlignment="Center" Click="ImportWords_Click">
+                    <FontIcon Glyph="&#xE8B5;"/>
+                </Button>
+            </StackPanel>
+            <TextBlock x:Name="StudyNoneDueText" HorizontalAlignment="Center" VerticalAlignment="Center"
+                       Visibility="{x:Bind ViewModel.HasNoDueWords, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}"/>
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="16"
                         Visibility="{x:Bind ViewModel.IsSessionFinished, Mode=OneWay, Converter={StaticResource BoolToVisibilityConverter}}">
                 <FontIcon Glyph="&#xE73E;" FontSize="54" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>

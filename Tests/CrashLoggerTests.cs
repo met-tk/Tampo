@@ -5,8 +5,26 @@ using Xunit;
 
 namespace NihongoVocab.Tests
 {
-    public class CrashLoggerTests
+    public class CrashLoggerTests : IDisposable
     {
+        private readonly string _tempLogPath;
+
+        public CrashLoggerTests()
+        {
+            _tempLogPath = Path.Combine(Path.GetTempPath(), $"tampo_crash_test_{Guid.NewGuid():N}.log");
+            CrashLogger.CustomLogFilePathForTesting = _tempLogPath;
+        }
+
+        public void Dispose()
+        {
+            CrashLogger.CustomLogFilePathForTesting = null;
+            try
+            {
+                if (File.Exists(_tempLogPath)) File.Delete(_tempLogPath);
+            }
+            catch { }
+        }
+
         [Fact]
         public void LogException_WritesFormattedExceptionToFile()
         {
@@ -20,6 +38,7 @@ namespace NihongoVocab.Tests
             }
 
             string logPath = CrashLogger.GetLogPath();
+            Assert.Equal(_tempLogPath, logPath);
             Assert.True(File.Exists(logPath));
 
             string content = File.ReadAllText(logPath);
@@ -36,6 +55,7 @@ namespace NihongoVocab.Tests
             CrashLogger.LogMessage(testMsg, "WARN");
 
             string logPath = CrashLogger.GetLogPath();
+            Assert.Equal(_tempLogPath, logPath);
             Assert.True(File.Exists(logPath));
 
             string content = File.ReadAllText(logPath);
