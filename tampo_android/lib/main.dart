@@ -11,12 +11,14 @@ import 'services/tts_service.dart';
 import 'services/db_service.dart';
 import 'services/fsrs_engine.dart';
 import 'services/sync_service.dart';
+import 'services/update_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeService.instance.init();
   await TtsService.instance.init();
   await SyncService.instance.init();
+  await UpdateService.instance.init();
   final savedRollover = await DatabaseService.instance.getSetting('day_rollover_hour');
   FsrsEngine.dayRolloverHour = (int.tryParse(savedRollover ?? '') ?? 4).clamp(0, 6);
 
@@ -85,6 +87,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       DataEventService.instance.notify('app_resumed');
       SyncService.instance.ensureSseConnected();
       SyncService.instance.checkAndPerformAutoSync();
+      UpdateService.instance.checkIfDueOnResume();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       TtsService.instance.handleExitCleanup();
     }
@@ -103,25 +106,49 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           if (idx == _currentIndex) return;
           setState(() => _currentIndex = idx);
         },
-        items: const [
-          BottomNavigationBarItem(
+        items: [
+          const BottomNavigationBarItem(
             icon: Icon(Icons.menu_book_outlined),
             activeIcon: Icon(Icons.menu_book),
             label: '词库',
           ),
-          BottomNavigationBarItem(
+          const BottomNavigationBarItem(
             icon: Icon(Icons.school_outlined),
             activeIcon: Icon(Icons.school),
             label: '学习',
           ),
-          BottomNavigationBarItem(
+          const BottomNavigationBarItem(
             icon: Icon(Icons.today_outlined),
             activeIcon: Icon(Icons.today),
             label: '今日',
           ),
           BottomNavigationBarItem(
-            icon: Icon(Icons.sync_alt_outlined),
-            activeIcon: Icon(Icons.sync_alt),
+            icon: ValueListenableBuilder<UpdateState>(
+              valueListenable: UpdateService.instance.stateNotifier,
+              builder: (context, _, _) {
+                final showDot = UpdateService.instance.hasUnignoredUpdate;
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const Icon(Icons.sync_alt_outlined),
+                    if (showDot)
+                      Positioned(
+                        right: -3,
+                        top: -2,
+                        child: Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.primary,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+            activeIcon: const Icon(Icons.sync_alt),
             label: '导入/同步',
           ),
         ],

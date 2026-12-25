@@ -9,9 +9,9 @@
     <ApplicationIcon>..\Assets\AppIcon.ico</ApplicationIcon>
 
     <!-- 版本号定义，与桌面端和安装器保持一致 -->
-    <Version>1.6.3</Version>
-    <AssemblyVersion>1.6.3.0</AssemblyVersion>
-    <FileVersion>1.6.3.0</FileVersion>
+    <Version>1.7.0</Version>
+    <AssemblyVersion>1.7.0.0</AssemblyVersion>
+    <FileVersion>1.7.0.0</FileVersion>
     <Product>Tampo Sync Service</Product>
     <Company>taketo</Company>
 

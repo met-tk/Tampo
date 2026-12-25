@@ -78,6 +78,11 @@ namespace NihongoVocab
             LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
             UpdateLocalizedStrings();
 
+            var updateService = App.GetService<AppUpdateService>();
+            updateService.StateChanged += OnUpdateStateChanged;
+            this.Activated += OnWindowActivatedForUpdate;
+            UpdateAvailableIndicator(updateService.CurrentState);
+
             // 恢复上次保存的明暗主题
             string savedTheme = UserPreferenceService.Instance.Get("App_Theme", "Default");
             ElementTheme currentTheme = ElementTheme.Default;
@@ -99,6 +104,14 @@ namespace NihongoVocab
             this.Closed += (s, e) =>
             {
                 LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
+                try
+                {
+                    var updateService = App.GetService<AppUpdateService>();
+                    updateService.StateChanged -= OnUpdateStateChanged;
+                    updateService.ConfigureAutoCheck(updateService.AutoCheckEnabled, windowVisible: false);
+                }
+                catch { }
+                this.Activated -= OnWindowActivatedForUpdate;
                 try { _yomitanLookupWindow?.Close(); } catch { }
                 _yomitanLookupWindow = null;
                 ReleaseWindowSubclass();
@@ -610,6 +623,69 @@ private void InitWindowSubclass()
         private void YomitanLookupButton_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
         {
             OpenYomitanLookupWindow();
+        }
+
+        private async void UpdateAvailableNavItem_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
+        {
+            await OpenUpdateDialogAsync();
+        }
+
+        private void OnWindowActivatedForUpdate(object sender, WindowActivatedEventArgs args)
+        {
+            try
+            {
+                var updateService = App.GetService<AppUpdateService>();
+                bool visible = args.WindowActivationState != WindowActivationState.Deactivated;
+                updateService.ConfigureAutoCheck(updateService.AutoCheckEnabled, visible || this.Visible);
+            }
+            catch { }
+        }
+
+        private void OnUpdateStateChanged(Models.UpdateStateSnapshot snapshot)
+        {
+            DispatcherQueue.TryEnqueue(() => UpdateAvailableIndicator(snapshot));
+        }
+
+        private void UpdateAvailableIndicator(Models.UpdateStateSnapshot snapshot)
+        {
+            if (UpdateAvailableNavItem == null) return;
+            try
+            {
+                var updateService = App.GetService<AppUpdateService>();
+                bool show = updateService.HasUnignoredUpdate && snapshot.Update != null;
+                UpdateAvailableNavItem.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                if (show && snapshot.Update != null)
+                {
+                    string ver = $"v{snapshot.Update.LatestVersion}";
+                    string tip = string.Format(
+                        LocalizationService.Instance.GetString("UpdateAvailableTipFormat", "发现新版本 {0}"), ver);
+                    if (UpdateAvailableNavText != null) UpdateAvailableNavText.Text = ver;
+                    ToolTipService.SetToolTip(UpdateAvailableNavItem, tip);
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(UpdateAvailableNavItem, tip);
+                }
+            }
+            catch { }
+        }
+
+        internal async System.Threading.Tasks.Task OpenUpdateDialogAsync()
+        {
+            if (this.Content?.XamlRoot == null) return;
+            try
+            {
+                var updateService = App.GetService<AppUpdateService>();
+                await UpdateDialogHelper.ShowUpdateDialogAsync(updateService, this.Content.XamlRoot, this.DispatcherQueue);
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "MainWindow.OpenUpdateDialogAsync");
+            }
+        }
+
+        internal void CloseSecondaryWindowsForUpdate()
+        {
+            SafeCloseActiveDialog();
+            try { _yomitanLookupWindow?.Close(); } catch { }
+            _yomitanLookupWindow = null;
         }
 
         internal void OpenYomitanLookupWindow(string? query = null)

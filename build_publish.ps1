@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $env:APPDATA = "$root\.nuget_appdata"
 $buildRoot = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
@@ -85,16 +85,15 @@ Get-ChildItem -Path $dst -File -Recurse |
 Write-Host "Done! Publish complete at $dst" -ForegroundColor Green
 
 # ---- Prepare Setup output directory ----------------------------------------
-$version = "1.6.3"
+$version = "1.7.0"
 $csprojContent = Get-Content "$root\Tampo.csproj" -Raw
 if ($csprojContent -match '<Version>([0-9\.]+)</Version>') {
     $version = $matches[1]
 }
 Write-Host "Target packaging version: v$version" -ForegroundColor Cyan
 
-$setupDir       = "$root\Setup"
-$setupExeFinal  = "$setupDir\Tampo_Setup_v$version.exe"
-$updateExeFinal = "$setupDir\Tampo_Update_v$version.exe"
+$setupDir      = "$root\Setup"
+$setupExeFinal = "$setupDir\Tampo_Setup_v$version.exe"
 
 Assert-SafeGeneratedDirectory $setupDir
 New-Item -ItemType Directory -Path $setupDir -Force | Out-Null
@@ -104,7 +103,7 @@ $version4 = if ($version -match '^\d+\.\d+\.\d+$') { "$version.0" } else { $vers
 $payloadZip = "$root\Installer\payload.zip"
 if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue }
 
-# Publish lightweight payload-free Uninstall.exe into $dst before creating payload.zip
+# 使用固定 AssemblyName 避免每次升级在 %TEMP%\.net\ 永久堆积带版本号的自解压缓存目录
 $uninstallStage = "$root\Installer\bin\uninstall_stage"
 Assert-SafeGeneratedDirectory $uninstallStage
 if (Test-Path $uninstallStage) { Remove-Item $uninstallStage -Recurse -Force -ErrorAction SilentlyContinue }
@@ -113,44 +112,48 @@ dotnet publish "$root\Installer\Tampo.Installer.csproj" `
     -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:AssemblyName="Uninstall" `
+    -p:AssemblyName="TampoUninstall" `
     -p:Version=$version `
     -p:AssemblyVersion=$version4 `
     -p:FileVersion=$version4 `
     -p:ProductVersion=$version `
     -o $uninstallStage | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Uninstaller publish failed." }
-if (-not (Test-Path "$uninstallStage\Uninstall.exe")) { throw "Lightweight Uninstall.exe was not produced." }
-Copy-Item "$uninstallStage\Uninstall.exe" "$dst\Uninstall.exe" -Force
+if (-not (Test-Path "$uninstallStage\TampoUninstall.exe")) { throw "Lightweight TampoUninstall.exe was not produced." }
+Copy-Item "$uninstallStage\TampoUninstall.exe" "$dst\Uninstall.exe" -Force
+Remove-Item "$dst\TampoUninstall.pdb" -Force -ErrorAction SilentlyContinue
 Remove-Item "$dst\Uninstall.pdb" -Force -ErrorAction SilentlyContinue
 if (Test-Path $uninstallStage) { Remove-Item $uninstallStage -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host "  Packing application payload into installer archive..." -ForegroundColor DarkGray
 Compress-Archive -Path "$dst\*" -DestinationPath $payloadZip -CompressionLevel Optimal
 
-Write-Host "  Compiling standalone single-file installer..." -ForegroundColor DarkGray
-# Pass AssemblyName directly so the output exe is already correctly named -- no rename step needed
+Write-Host "  Compiling standalone single-file installer/updater..." -ForegroundColor DarkGray
+$setupStage = "$root\Installer\bin\setup_stage"
+Assert-SafeGeneratedDirectory $setupStage
+if (Test-Path $setupStage) { Remove-Item $setupStage -Recurse -Force -ErrorAction SilentlyContinue }
 dotnet publish "$root\Installer\Tampo.Installer.csproj" `
     -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:AssemblyName="Tampo_Setup_v$version" `
+    -p:AssemblyName="TampoSetup" `
     -p:Version=$version `
     -p:AssemblyVersion=$version4 `
     -p:FileVersion=$version4 `
     -p:ProductVersion=$version `
-    -o $setupDir | Out-Null
+    -o $setupStage | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Installer publish failed." }
+if (-not (Test-Path "$setupStage\TampoSetup.exe")) { throw "Standalone TampoSetup.exe was not produced." }
+Copy-Item "$setupStage\TampoSetup.exe" $setupExeFinal -Force
+if (Test-Path $setupStage) { Remove-Item $setupStage -Recurse -Force -ErrorAction SilentlyContinue }
 
 # ---- Clean intermediate artifacts ------------------------------------------
-if (Test-Path $payloadZip)           { Remove-Item $payloadZip           -Force -ErrorAction SilentlyContinue }
+if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue }
 Get-ChildItem -Path $setupDir -File | Where-Object { $_.Extension -eq ".pdb" } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 if (Test-Path $setupExeFinal) {
-    Copy-Item $setupExeFinal $updateExeFinal -Force
     Write-Host "Done! Publish complete at $dst" -ForegroundColor Green
-    Write-Host "Done! Setup installer generated at $setupExeFinal" -ForegroundColor Green
-    Write-Host "Done! Update executable generated at $updateExeFinal" -ForegroundColor Green
+    Write-Host "Done! Unified setup/update installer generated at $setupExeFinal" -ForegroundColor Green
 } else {
     Write-Warning "Installer exe not found at expected path: $setupExeFinal"
     Write-Host "Files in Setup dir:" -ForegroundColor Yellow

@@ -577,14 +577,69 @@
                 </StackPanel>
             </Border>
 
-            <!-- 4. 关于 -->
+            <!-- 5. 应用更新 -->
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                    CornerRadius="8" Padding="16">
+                <StackPanel Spacing="14">
+                    <TextBlock x:Name="SectionUpdatesTextBlock" Text="应用更新" FontWeight="SemiBold" FontSize="14"/>
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="3" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <TextBlock x:Name="UpdateCurrentVersionTextBlock" Text="v1.7.0" FontSize="13" FontWeight="Medium"/>
+                                <Border Background="{ThemeResource LayerFillColorDefaultBrush}" CornerRadius="4" Padding="6,1">
+                                    <TextBlock x:Name="UpdateModeBadgeTextBlock" Text="安装版" FontSize="11" Opacity="0.75"/>
+                                </Border>
+                            </StackPanel>
+                            <TextBlock x:Name="UpdateStatusTextBlock" Text="GitHub Releases" FontSize="11" Opacity="0.6" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button x:Name="ViewUpdateButton" Visibility="Collapsed" Click="ViewUpdateButton_Click"
+                                    Style="{ThemeResource AccentButtonStyle}" Width="34" Height="32" Padding="0"
+                                    ToolTipService.ToolTip="查看新版本" AutomationProperties.Name="查看新版本">
+                                <FontIcon Glyph="&#xE896;" FontSize="14"/>
+                            </Button>
+                            <Button x:Name="CheckUpdateButton" Click="CheckUpdateButton_Click"
+                                    Style="{ThemeResource DefaultButtonStyle}" Width="34" Height="32" Padding="0"
+                                    ToolTipService.ToolTip="检查更新" AutomationProperties.Name="检查更新">
+                                <Grid>
+                                    <FontIcon x:Name="CheckUpdateIcon" Glyph="&#xE72C;" FontSize="14"/>
+                                    <ProgressRing x:Name="CheckUpdateSpinner" Width="14" Height="14" IsActive="False" Visibility="Collapsed"/>
+                                </Grid>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="AutoCheckUpdatesLabelTextBlock" Text="自动检查更新" FontSize="13" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="AutoCheckUpdatesDescTextBlock" Text="启动后每 6 小时静默检查一次；直连受阻时自动切换至多源共识镜像" FontSize="11" Opacity="0.5" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ToggleSwitch x:Name="AutoCheckUpdatesToggleSwitch" Grid.Column="1" IsOn="True"
+                                      Toggled="AutoCheckUpdatesToggleSwitch_Toggled"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 6. 关于 -->
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
                     CornerRadius="8" Padding="16">
                 <StackPanel Spacing="8">
                     <TextBlock x:Name="SectionAboutTextBlock" Text="关于 Tampo" FontWeight="SemiBold" FontSize="14"/>
                     <StackPanel Spacing="4" Margin="0,2,0,0">
-                        <TextBlock x:Name="AboutVersionTextBlock" Text="版本: v1.6.3 (Windows App SDK / WinUI 3)" FontSize="12" Opacity="0.7"/>
+                        <TextBlock x:Name="AboutVersionTextBlock" Text="版本: v1.7.0 (Windows App SDK / WinUI 3)" FontSize="12" Opacity="0.7"/>
                         <TextBlock x:Name="AboutArchTextBlock" Text="架构: x64 Self-Contained 独立部署" FontSize="12" Opacity="0.7"/>
                         <TextBlock x:Name="AboutEngineTextBlock" Text="算法引擎: FSRS v4.5 (Free Spaced Repetition Scheduler)" FontSize="12" Opacity="0.7"/>
                         

@@ -48,6 +48,8 @@ namespace NihongoVocab
             var prefService = new UserPreferenceService(dbService);
             var presetManager = new PresetManager();
             var webExportService = new WebExportService();
+            var appVer = typeof(App).Assembly.GetName().Version;
+            string currentVersion = appVer != null ? $"{appVer.Major}.{appVer.Minor}.{Math.Max(0, appVer.Build)}" : LocalizationService.AppVersion;
 
             LocalizationService.LanguageLoader = () => prefService.Get("App_Language", "zh-CN");
             LocalizationService.LanguagePersister = (lang) => prefService.Set("App_Language", lang);
@@ -59,6 +61,58 @@ namespace NihongoVocab
             Services[typeof(LocalizationService)] = LocalizationService.Instance;
             Services[typeof(WebExportService)] = webExportService;
             Services[typeof(StandaloneDictionaryService)] = new StandaloneDictionaryService();
+            Services[typeof(AppUpdateService)] = new AppUpdateService(
+                currentVersion: currentVersion,
+                readBoolPref: (k, d) => prefService.GetBool(k, d),
+                writeBoolPref: (k, v) => prefService.SetBool(k, v),
+                readStringPref: (k, d) => prefService.Get(k, d),
+                writeStringPref: (k, v) => prefService.Set(k, v),
+                prepareForExitAsync: async () =>
+                {
+                    try
+                    {
+                        var tcs = new TaskCompletionSource<bool>();
+                        RunOnUIThread(() =>
+                        {
+                            try { MainWindowInstance?.CloseSecondaryWindowsForUpdate(); } catch { }
+                            tcs.TrySetResult(true);
+                        });
+                        await Task.WhenAny(tcs.Task, Task.Delay(1500));
+                    }
+                    catch { }
+
+                    try { _crossProcessListener?.Dispose(); _crossProcessListener = null; } catch { }
+                    try { await SyncServiceController.Instance.StopServiceAsync(); } catch { }
+                    try
+                    {
+                        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        await dbService.CreateAutomaticBackupAsync($"vocab_pre_update_v{currentVersion}_{stamp}.db");
+                        string backupDir = dbService.GetBackupsDirectoryPath();
+                        if (System.IO.Directory.Exists(backupDir))
+                        {
+                            var preBackups = new System.IO.DirectoryInfo(backupDir)
+                                .GetFiles("vocab_pre_update_*.db");
+                            System.Array.Sort(preBackups, (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+                            for (int i = 3; i < preBackups.Length; i++)
+                            {
+                                try { preBackups[i].Delete(); } catch { }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        CrashLogger.LogException(ex, "App.PreUpdateBackup");
+                    }
+                    try { await dbService.CloseAsync(); } catch { }
+                },
+                quitApp: () =>
+                {
+                    RunOnUIThread(() =>
+                    {
+                        try { MainWindowInstance?.Close(); } catch { }
+                        try { Application.Current.Exit(); } catch { }
+                    });
+                });
 
             // ViewModels
             Services[typeof(ImportViewModel)] = new ImportViewModel(dbService, presetManager);
@@ -168,6 +222,16 @@ namespace NihongoVocab
                         {
                             DatabaseService.NotifyViewDataChanged();
                         });
+
+                        // 清理过期更新临时文件并启动周期性静默检查调度
+                        try
+                        {
+                            GetService<AppUpdateService>().InitializeStartupMaintenance();
+                        }
+                        catch (Exception ex)
+                        {
+                            CrashLogger.LogException(ex, "App.InitializeUpdater");
+                        }
                     }
                     catch (Exception ex)
                     {

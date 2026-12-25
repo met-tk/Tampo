@@ -1456,7 +1456,7 @@
     <value>提取成功：「{0}」 (捕获组: {1})</value>
   </data>
   <data name="VersionLabel" xml:space="preserve">
-    <value>v1.6.3</value>
+    <value>v1.7.0</value>
   </data>
   <data name="DayRolloverLabel" xml:space="preserve">
     <value>日次更新時刻</value>
@@ -1972,6 +1972,81 @@
   </data>
   <data name="YomitanLookupTitle" xml:space="preserve">
     <value>Yomitan 辞書</value>
+  </data>
+  <data name="SectionUpdates" xml:space="preserve">
+    <value>アプリの更新</value>
+  </data>
+  <data name="AutoCheckUpdatesLabel" xml:space="preserve">
+    <value>更新を自動確認</value>
+  </data>
+  <data name="AutoCheckUpdatesDesc" xml:space="preserve">
+    <value>起動後に 6 時間ごとに確認し、直接接続できない場合はマルチミラー検証へ自動切替します</value>
+  </data>
+  <data name="TooltipCheckUpdates" xml:space="preserve">
+    <value>更新を確認</value>
+  </data>
+  <data name="TooltipViewNewVersion" xml:space="preserve">
+    <value>新バージョンを表示</value>
+  </data>
+  <data name="TooltipOpenReleasePage" xml:space="preserve">
+    <value>ブラウザでリリースページを開く</value>
+  </data>
+  <data name="TooltipIgnoreVersion" xml:space="preserve">
+    <value>このバージョンを無視</value>
+  </data>
+  <data name="TooltipCancelDownload" xml:space="preserve">
+    <value>ダウンロードを中止</value>
+  </data>
+  <data name="TooltipStartUpdate" xml:space="preserve">
+    <value>今すぐ更新</value>
+  </data>
+  <data name="TooltipRetryUpdate" xml:space="preserve">
+    <value>更新を再試行</value>
+  </data>
+  <data name="UpdateDialogTitle" xml:space="preserve">
+    <value>新しいバージョンがあります</value>
+  </data>
+  <data name="UpdateAvailableTipFormat" xml:space="preserve">
+    <value>新しいバージョン {0} が利用可能です</value>
+  </data>
+  <data name="UpdateStatusChecking" xml:space="preserve">
+    <value>更新を確認しています...</value>
+  </data>
+  <data name="UpdateStatusUpToDate" xml:space="preserve">
+    <value>最新バージョンです</value>
+  </data>
+  <data name="UpdateStatusAvailableFormat" xml:space="preserve">
+    <value>新しいバージョン v{0} が利用可能です</value>
+  </data>
+  <data name="UpdateModeInstalled" xml:space="preserve">
+    <value>インストール版</value>
+  </data>
+  <data name="UpdateModePortable" xml:space="preserve">
+    <value>ポータブル版</value>
+  </data>
+  <data name="UpdateModeDev" xml:space="preserve">
+    <value>開発版</value>
+  </data>
+  <data name="UpdateAutoHint" xml:space="preserve">
+    <value>ダウンロードと検証の後、Tampo は自動的に再起動して更新を完了します。</value>
+  </data>
+  <data name="UpdateDevHint" xml:space="preserve">
+    <value>開発モードのため、GitHub リリースページから手動でダウンロードしてください。</value>
+  </data>
+  <data name="UpdateManualHint" xml:space="preserve">
+    <value>ミラー経由で更新を検出しました。安全のため、GitHub リリースページから手動でダウンロードしてください。</value>
+  </data>
+  <data name="UpdateDefaultNotesFormat" xml:space="preserve">
+    <value>GitHub で Tampo v{0} が公開されました。</value>
+  </data>
+  <data name="UpdateDownloadingLabel" xml:space="preserve">
+    <value>更新パッケージをダウンロード中</value>
+  </data>
+  <data name="UpdateVerifyingLabel" xml:space="preserve">
+    <value>SHA-256 を検証中...</value>
+  </data>
+  <data name="UpdateInstallingLabel" xml:space="preserve">
+    <value>サイレントインストールへ引き継ぎ中...</value>
   </data>
 </root>
 

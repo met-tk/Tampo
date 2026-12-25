@@ -1456,7 +1456,7 @@
     <value>提取成功：「{0}」 (捕获组: {1})</value>
   </data>
   <data name="VersionLabel" xml:space="preserve">
-    <value>v1.6.3</value>
+    <value>v1.7.0</value>
   </data>
   <data name="DayRolloverLabel" xml:space="preserve">
     <value>每日结算时刻</value>
@@ -1972,6 +1972,81 @@
   </data>
   <data name="YomitanLookupTitle" xml:space="preserve">
     <value>Yomitan 查词</value>
+  </data>
+  <data name="SectionUpdates" xml:space="preserve">
+    <value>应用更新</value>
+  </data>
+  <data name="AutoCheckUpdatesLabel" xml:space="preserve">
+    <value>自动检查更新</value>
+  </data>
+  <data name="AutoCheckUpdatesDesc" xml:space="preserve">
+    <value>启动后每 6 小时静默检查一次；直连受阻时自动切换至多源共识镜像</value>
+  </data>
+  <data name="TooltipCheckUpdates" xml:space="preserve">
+    <value>检查更新</value>
+  </data>
+  <data name="TooltipViewNewVersion" xml:space="preserve">
+    <value>查看新版本</value>
+  </data>
+  <data name="TooltipOpenReleasePage" xml:space="preserve">
+    <value>在浏览器查看发布页</value>
+  </data>
+  <data name="TooltipIgnoreVersion" xml:space="preserve">
+    <value>忽略此版本</value>
+  </data>
+  <data name="TooltipCancelDownload" xml:space="preserve">
+    <value>取消下载</value>
+  </data>
+  <data name="TooltipStartUpdate" xml:space="preserve">
+    <value>立即更新</value>
+  </data>
+  <data name="TooltipRetryUpdate" xml:space="preserve">
+    <value>重试更新</value>
+  </data>
+  <data name="UpdateDialogTitle" xml:space="preserve">
+    <value>发现新版本</value>
+  </data>
+  <data name="UpdateAvailableTipFormat" xml:space="preserve">
+    <value>发现新版本 {0}</value>
+  </data>
+  <data name="UpdateStatusChecking" xml:space="preserve">
+    <value>正在检查更新...</value>
+  </data>
+  <data name="UpdateStatusUpToDate" xml:space="preserve">
+    <value>当前已是最新版本</value>
+  </data>
+  <data name="UpdateStatusAvailableFormat" xml:space="preserve">
+    <value>发现新版本 v{0}</value>
+  </data>
+  <data name="UpdateModeInstalled" xml:space="preserve">
+    <value>安装版</value>
+  </data>
+  <data name="UpdateModePortable" xml:space="preserve">
+    <value>便携版</value>
+  </data>
+  <data name="UpdateModeDev" xml:space="preserve">
+    <value>开发版</value>
+  </data>
+  <data name="UpdateAutoHint" xml:space="preserve">
+    <value>下载并校验后，Tampo 会自动重启并完成更新。</value>
+  </data>
+  <data name="UpdateDevHint" xml:space="preserve">
+    <value>当前为开发运行模式，请前往 GitHub 发布页手动获取更新包。</value>
+  </data>
+  <data name="UpdateManualHint" xml:space="preserve">
+    <value>当前版本信息来自镜像兜底通道，为保障安全请前往 GitHub 发布页手动下载更新。</value>
+  </data>
+  <data name="UpdateDefaultNotesFormat" xml:space="preserve">
+    <value>GitHub 已发布 Tampo v{0}。</value>
+  </data>
+  <data name="UpdateDownloadingLabel" xml:space="preserve">
+    <value>正在下载更新包</value>
+  </data>
+  <data name="UpdateVerifyingLabel" xml:space="preserve">
+    <value>正在校验 SHA-256 完整性...</value>
+  </data>
+  <data name="UpdateInstallingLabel" xml:space="preserve">
+    <value>正在交接静默安装并准备重启...</value>
   </data>
 </root>
 

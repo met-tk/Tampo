@@ -118,15 +118,28 @@
             </NavigationView.MenuItems>
 
             <NavigationView.PaneFooter>
-                <NavigationViewItem x:Name="YomitanLookupButton" SelectsOnInvoked="False" Tapped="YomitanLookupButton_Tapped"
-                                    AutomationProperties.Name="Yomitan 查词" ToolTipService.ToolTip="Yomitan 查词">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8B7;"/>
-                    </NavigationViewItem.Icon>
-                    <NavigationViewItem.Content>
-                        <TextBlock x:Name="YomitanLookupButtonText" Text="Yomitan 查词"/>
-                    </NavigationViewItem.Content>
-                </NavigationViewItem>
+                <StackPanel Spacing="2">
+                    <NavigationViewItem x:Name="UpdateAvailableNavItem" Visibility="Collapsed" SelectsOnInvoked="False"
+                                        Tapped="UpdateAvailableNavItem_Tapped"
+                                        AutomationProperties.Name="发现新版本" ToolTipService.ToolTip="发现新版本">
+                        <NavigationViewItem.Icon>
+                            <FontIcon Glyph="&#xE896;" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        </NavigationViewItem.Icon>
+                        <NavigationViewItem.Content>
+                            <TextBlock x:Name="UpdateAvailableNavText" Text="" FontWeight="SemiBold"
+                                       Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        </NavigationViewItem.Content>
+                    </NavigationViewItem>
+                    <NavigationViewItem x:Name="YomitanLookupButton" SelectsOnInvoked="False" Tapped="YomitanLookupButton_Tapped"
+                                        AutomationProperties.Name="Yomitan 查词" ToolTipService.ToolTip="Yomitan 查词">
+                        <NavigationViewItem.Icon>
+                            <FontIcon Glyph="&#xE8B7;"/>
+                        </NavigationViewItem.Icon>
+                        <NavigationViewItem.Content>
+                            <TextBlock x:Name="YomitanLookupButtonText" Text="Yomitan 查词"/>
+                        </NavigationViewItem.Content>
+                    </NavigationViewItem>
+                </StackPanel>
             </NavigationView.PaneFooter>
 
             <!-- 页面内容承载容器 -->

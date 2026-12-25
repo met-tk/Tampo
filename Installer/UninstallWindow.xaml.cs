@@ -137,10 +137,20 @@ namespace NihongoVocab.Installer
 
         private async void UninstallButton_Click(object sender, RoutedEventArgs e)
         {
+            bool keepData = KeepUserDataCheckBox.IsChecked == true;
+            if (!keepData)
+            {
+                var confirm = MessageBox.Show(
+                    _loc.ConfirmDeleteDataWarning,
+                    _loc.UninstallTitle,
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (confirm != MessageBoxResult.Yes) return;
+            }
+
             ConfirmStepPanel.Visibility = Visibility.Collapsed;
             ProgressStepPanel.Visibility = Visibility.Visible;
-
-            bool keepData = KeepUserDataCheckBox.IsChecked == true;
 
             var result = await Task.Run(() => PerformUninstall(keepData));
 
@@ -197,7 +207,7 @@ namespace NihongoVocab.Installer
 
                 UpdateProgress(35, _loc.UninstallingTitle);
 
-                // 2. 清理系统快捷方式
+                // 2. 清理系统快捷方式（含旧名 NihongoVocab.lnk）
                 try
                 {
                     string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Tampo.lnk");
@@ -205,6 +215,8 @@ namespace NihongoVocab.Installer
 
                     string startMenuLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Tampo.lnk");
                     if (File.Exists(startMenuLnk)) File.Delete(startMenuLnk);
+
+                    InstallEngine.CleanupLegacyShortcuts();
                 }
                 catch { cleanupIncomplete = true; }
 
@@ -247,6 +259,9 @@ namespace NihongoVocab.Installer
                 }
                 catch { cleanupIncomplete = true; }
 
+                // 清理历史自解压缓存与其他遗留卸载壳目录（跳过当前运行目录）
+                InstallEngine.CleanupTempInstallerArtifacts();
+
                 UpdateProgress(100, _loc.UninstallSuccess);
                 return (true, cleanupIncomplete);
             }
@@ -272,7 +287,7 @@ namespace NihongoVocab.Installer
                     return false;
                 }
                 if (!Directory.Exists(fullPath) ||
-                    (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+                    InstallEngine.HasReparsePointInPath(fullPath))
                     return false;
 
                 if (userDataDirectory)

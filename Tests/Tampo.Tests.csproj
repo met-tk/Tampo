@@ -9,7 +9,7 @@
     <IsTestProject>true</IsTestProject>
     <TargetName>Tampo.Tests2</TargetName>
     <AssemblyName>Tampo.Tests2</AssemblyName>
-    <Version>1.6.3</Version>
+    <Version>1.7.0</Version>
     <!-- 启用 TAMPO_SYNC_SERVICE 条件编译宏 -->
     <DefineConstants>$(DefineConstants);TAMPO_SYNC_SERVICE</DefineConstants>
   </PropertyGroup>
@@ -61,6 +61,9 @@
     <Compile Include="..\Services\CrossProcessEventListener.cs" Link="CrossProcessEventListener.cs" />
     <Compile Include="..\Models\SyncPayload.cs" Link="SyncPayload.cs" />
     <Compile Include="..\Services\SyncServiceController.cs" Link="SyncServiceController.cs" />
+    <Compile Include="..\Models\UpdateModels.cs" Link="UpdateModels.cs" />
+    <Compile Include="..\Services\AppUpdateService.cs" Link="AppUpdateService.cs" />
+    <Compile Include="..\Installer\InstallEngine.cs" Link="InstallEngine.cs" />
     <!-- 链接守护服务核心组件 (注意：不可链接 Program.cs) -->
     <Compile Include="..\SyncService\HttpSyncServer.cs" Link="HttpSyncServer.cs" />
     <Compile Include="..\SyncService\MemoryOptimizer.cs" Link="MemoryOptimizer.cs" />

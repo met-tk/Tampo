@@ -20,6 +20,7 @@ namespace NihongoVocab.Views
         private int _isLoadingPairedDevices;
         private bool _isUpdatingSyncUI;
         private bool _isUpdatingYomitanUI;
+        private bool _isUpdatingUpdateToggleUI;
 
         public SettingsPage()
         {
@@ -45,6 +46,10 @@ namespace NihongoVocab.Views
                 DatabaseService.DeviceMetadataChanged += OnDeviceMetadataChanged;
                 SyncServiceController.Instance.ServiceStatusChanged -= OnSyncServiceStatusChanged;
                 SyncServiceController.Instance.ServiceStatusChanged += OnSyncServiceStatusChanged;
+                var updateService = App.GetService<AppUpdateService>();
+                updateService.StateChanged -= OnAppUpdateStateChanged;
+                updateService.StateChanged += OnAppUpdateStateChanged;
+                UpdateAppUpdateUI(updateService.CurrentState);
 
                 await UpdateSyncServiceUIAsync();
                 await LoadPairedDevicesAsync();
@@ -59,6 +64,7 @@ namespace NihongoVocab.Views
                 DatabaseService.DataChanged -= OnDatabaseDataChanged;
                 DatabaseService.DeviceMetadataChanged -= OnDeviceMetadataChanged;
                 SyncServiceController.Instance.ServiceStatusChanged -= OnSyncServiceStatusChanged;
+                try { App.GetService<AppUpdateService>().StateChanged -= OnAppUpdateStateChanged; } catch { }
             };
             UpdateLocalizedStrings();
         }
@@ -120,7 +126,32 @@ namespace NihongoVocab.Views
             if (ClearDataButtonText != null) ClearDataButtonText.Text = loc.GetString("ButtonClearAllData", "清空并重置");
 
             if (SectionAboutTextBlock != null) SectionAboutTextBlock.Text = loc.GetString("AboutTitle", "关于 Tampo");
-            if (AboutVersionTextBlock != null) AboutVersionTextBlock.Text = loc.GetString("VersionLabel", $"版本: v{LocalizationService.AppVersion} (Windows App SDK / WinUI 3)");
+            if (AboutVersionTextBlock != null)
+            {
+                string currentVer = App.GetService<AppUpdateService>().CurrentVersion;
+                AboutVersionTextBlock.Text = loc.GetString("VersionLabel", $"版本: v{currentVer} (Windows App SDK / WinUI 3)");
+            }
+            if (SectionUpdatesTextBlock != null) SectionUpdatesTextBlock.Text = loc.GetString("SectionUpdates", "应用更新");
+            if (AutoCheckUpdatesLabelTextBlock != null) AutoCheckUpdatesLabelTextBlock.Text = loc.GetString("AutoCheckUpdatesLabel", "自动检查更新");
+            if (AutoCheckUpdatesDescTextBlock != null) AutoCheckUpdatesDescTextBlock.Text = loc.GetString("AutoCheckUpdatesDesc", "启动后每 6 小时静默检查一次；直连受阻时自动切换至多源共识镜像");
+            if (CheckUpdateButton != null)
+            {
+                string checkTip = loc.GetString("TooltipCheckUpdates", "检查更新");
+                ToolTipService.SetToolTip(CheckUpdateButton, checkTip);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(CheckUpdateButton, checkTip);
+            }
+            if (ViewUpdateButton != null)
+            {
+                string viewTip = loc.GetString("TooltipViewNewVersion", "查看新版本");
+                ToolTipService.SetToolTip(ViewUpdateButton, viewTip);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ViewUpdateButton, viewTip);
+            }
+            if (AutoCheckUpdatesToggleSwitch != null)
+            {
+                AutoCheckUpdatesToggleSwitch.OnContent = loc.GetString("ToggleOn", "开");
+                AutoCheckUpdatesToggleSwitch.OffContent = loc.GetString("ToggleOff", "关");
+            }
+            try { UpdateAppUpdateUI(App.GetService<AppUpdateService>().CurrentState); } catch { }
             if (AboutArchTextBlock != null) AboutArchTextBlock.Text = loc.GetString("ArchLabel", "架构: x64 Self-Contained 独立部署");
             if (AboutEngineTextBlock != null) AboutEngineTextBlock.Text = loc.GetString("EngineLabel", "算法引擎: FSRS v4.5 (Free Spaced Repetition Scheduler)");
             if (AuthorLinkButton != null) AuthorLinkButton.Content = loc.GetString("AuthorLinkText", "找我玩");
@@ -1174,6 +1205,106 @@ namespace NihongoVocab.Views
                 {
                     CrashLogger.LogException(ex, "SettingsPage.UnbindDevice_Click");
                 }
+            }
+        }
+
+        #endregion
+
+        #region 应用自动更新
+
+        private void OnAppUpdateStateChanged(Models.UpdateStateSnapshot snapshot)
+        {
+            DispatcherQueue.TryEnqueue(() => UpdateAppUpdateUI(snapshot));
+        }
+
+        private void UpdateAppUpdateUI(Models.UpdateStateSnapshot snapshot)
+        {
+            if (UpdateCurrentVersionTextBlock == null) return;
+            var loc = LocalizationService.Instance;
+            var updateService = App.GetService<AppUpdateService>();
+
+            UpdateCurrentVersionTextBlock.Text = $"v{snapshot.CurrentVersion}";
+            if (UpdateModeBadgeTextBlock != null)
+                UpdateModeBadgeTextBlock.Text = UpdateDialogHelper.GetModeLabel(snapshot.Mode, loc);
+
+            bool checking = snapshot.Phase == Models.UpdatePhase.Checking;
+            if (CheckUpdateButton != null) CheckUpdateButton.IsEnabled = !snapshot.IsBusy;
+            if (CheckUpdateIcon != null) CheckUpdateIcon.Visibility = checking ? Visibility.Collapsed : Visibility.Visible;
+            if (CheckUpdateSpinner != null)
+            {
+                CheckUpdateSpinner.IsActive = checking;
+                CheckUpdateSpinner.Visibility = checking ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            bool hasUpdate = snapshot.Update != null;
+            if (ViewUpdateButton != null)
+                ViewUpdateButton.Visibility = hasUpdate ? Visibility.Visible : Visibility.Collapsed;
+
+            if (UpdateStatusTextBlock != null)
+            {
+                if (checking)
+                    UpdateStatusTextBlock.Text = loc.GetString("UpdateStatusChecking", "正在检查更新...");
+                else if (snapshot.Phase == Models.UpdatePhase.Error && !string.IsNullOrWhiteSpace(snapshot.Error))
+                    UpdateStatusTextBlock.Text = snapshot.Error;
+                else if (hasUpdate && snapshot.Update != null)
+                    UpdateStatusTextBlock.Text = string.Format(loc.GetString("UpdateStatusAvailableFormat", "发现新版本 v{0}"), snapshot.Update.LatestVersion);
+                else if (snapshot.Phase == Models.UpdatePhase.UpToDate)
+                    UpdateStatusTextBlock.Text = loc.GetString("UpdateStatusUpToDate", "当前已是最新版本");
+                else if (!string.IsNullOrWhiteSpace(snapshot.LastFailedInstallLog))
+                    UpdateStatusTextBlock.Text = $"上次更新未完成：{snapshot.LastFailedInstallLog}";
+                else
+                    UpdateStatusTextBlock.Text = "GitHub Releases";
+            }
+
+            if (AutoCheckUpdatesToggleSwitch != null)
+            {
+                _isUpdatingUpdateToggleUI = true;
+                try
+                {
+                    AutoCheckUpdatesToggleSwitch.IsOn = updateService.AutoCheckEnabled;
+                }
+                finally
+                {
+                    _isUpdatingUpdateToggleUI = false;
+                }
+            }
+        }
+
+        private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var updateService = App.GetService<AppUpdateService>();
+                var snap = await updateService.CheckForUpdatesAsync(silent: false);
+                if (snap.Update != null && App.MainWindowInstance != null)
+                {
+                    await App.MainWindowInstance.OpenUpdateDialogAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "SettingsPage.CheckUpdateButton_Click");
+            }
+        }
+
+        private async void ViewUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (App.MainWindowInstance != null)
+            {
+                await App.MainWindowInstance.OpenUpdateDialogAsync();
+            }
+        }
+
+        private void AutoCheckUpdatesToggleSwitch_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isUpdatingUpdateToggleUI || AutoCheckUpdatesToggleSwitch == null) return;
+            try
+            {
+                App.GetService<AppUpdateService>().AutoCheckEnabled = AutoCheckUpdatesToggleSwitch.IsOn;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.LogException(ex, "SettingsPage.AutoCheckUpdatesToggleSwitch_Toggled");
             }
         }
 

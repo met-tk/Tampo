@@ -45,7 +45,7 @@ namespace NihongoVocab.SyncService
     public sealed class HttpSyncServer : IAsyncDisposable, IDisposable
     {
         public const int DefaultPort = 52080;
-        public const string ServerVersion = "1.6.3";
+        public const string ServerVersion = "1.7.0";
         public int Port { get; }
 
         private TcpListener? _tcpListener;

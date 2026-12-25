@@ -6,6 +6,8 @@ import '../services/db_service.dart';
 import '../services/event_service.dart';
 import '../services/fsrs_engine.dart';
 import '../services/sync_service.dart';
+import '../services/update_service.dart';
+import 'update_sheet.dart';
 
 class SettingsDialog extends StatefulWidget {
   const SettingsDialog({super.key});
@@ -426,19 +428,135 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     ),
                   ),
 
-                  // 底部版本与制作人信息（隐藏构建号，仅保留版本号）
+                  const SizedBox(height: 16),
+                  _buildSectionHeader('应用更新', Icons.system_update_outlined, theme),
+                  const SizedBox(height: 8),
+
+                  ValueListenableBuilder<UpdateState>(
+                    valueListenable: UpdateService.instance.stateNotifier,
+                    builder: (context, upd, _) {
+                      final ver = upd.currentVersion.isNotEmpty ? upd.currentVersion : '1.7.0';
+                      final checking = upd.phase == 'checking';
+                      final hasUpdate = upd.update != null;
+                      String statusText = 'GitHub Releases';
+                      if (checking) {
+                        statusText = '正在检查更新...';
+                      } else if (upd.phase == 'error' && upd.error.isNotEmpty) {
+                        statusText = UpdateService.formatFriendlyError(upd.error);
+                      } else if (hasUpdate) {
+                        statusText = '发现新版本 v${upd.update!.latestVersion}';
+                      } else if (upd.phase == 'up-to-date') {
+                        statusText = '当前已是最新版本';
+                      }
+                      return Container(
+                        decoration: BoxDecoration(
+                          color: theme.cardTheme.color,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: theme.colorScheme.outline),
+                        ),
+                        child: Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '当前版本 v$ver',
+                                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          statusText,
+                                          style: TextStyle(fontSize: 11, color: theme.hintColor),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (hasUpdate)
+                                    Semantics(
+                                      label: '查看新版本',
+                                      button: true,
+                                      child: IconButton(
+                                        icon: Icon(Icons.download_rounded, size: 20, color: theme.colorScheme.primary),
+                                        tooltip: '查看新版本',
+                                        onPressed: () => UpdateSheet.show(context),
+                                      ),
+                                    ),
+                                  Semantics(
+                                    label: '检查更新',
+                                    button: true,
+                                    child: IconButton(
+                                      icon: checking
+                                          ? const SizedBox(
+                                              width: 18,
+                                              height: 18,
+                                              child: CircularProgressIndicator(strokeWidth: 2),
+                                            )
+                                          : const Icon(Icons.refresh_rounded, size: 20),
+                                      tooltip: '检查更新',
+                                      onPressed: upd.isBusy
+                                          ? null
+                                          : () async {
+                                              final next = await UpdateService.instance.checkForUpdates(silent: false);
+                                              if (next.update != null && context.mounted) {
+                                                UpdateSheet.show(context);
+                                              }
+                                            },
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const Divider(height: 1),
+                            ValueListenableBuilder<bool>(
+                              valueListenable: UpdateService.instance.autoCheckNotifier,
+                              builder: (context, autoCheck, _) {
+                                return SwitchListTile(
+                                  title: const Text(
+                                    '自动检查更新',
+                                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                  ),
+                                  subtitle: Text(
+                                    '每 6 小时静默检查一次；直连受阻时自动切换多源共识镜像',
+                                    style: TextStyle(fontSize: 11, color: theme.hintColor),
+                                  ),
+                                  value: autoCheck,
+                                  onChanged: (val) {
+                                    UpdateService.instance.setAutoCheckEnabled(val);
+                                    HapticFeedback.selectionClick();
+                                  },
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+
+                  // 底部版本与制作人信息（动态读取原生版本号）
                   const SizedBox(height: 24),
                   Center(
                     child: Column(
                       children: [
-                        Text(
-                          'Tampo Android v1.5.4',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: theme.hintColor.withValues(alpha: 0.8),
-                            letterSpacing: 0.5,
-                          ),
+                        ValueListenableBuilder<UpdateState>(
+                          valueListenable: UpdateService.instance.stateNotifier,
+                          builder: (context, upd, _) {
+                            final ver = upd.currentVersion.isNotEmpty ? upd.currentVersion : '1.7.0';
+                            return Text(
+                              'Tampo Android v$ver',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: theme.hintColor.withValues(alpha: 0.8),
+                                letterSpacing: 0.5,
+                              ),
+                            );
+                          },
                         ),
                         const SizedBox(height: 4),
                         Text(

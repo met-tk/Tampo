@@ -268,7 +268,7 @@ namespace NihongoVocab.Services
         {
             SQLitePCL.Batteries_V2.Init();
             _httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(8) };
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Tampo/1.6.3 (+https://github.com/yomidevs/yomitan)");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Tampo/1.7.0 (+https://github.com/yomidevs/yomitan)");
             _rootDirectory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "NihongoVocab", "Yomitan");

@@ -123,7 +123,7 @@ namespace NihongoVocab.Tests
             {
                 status = "ok",
                 service = "TampoSyncService",
-                version = "1.6.3",
+                version = "1.7.0",
                 name = "DESKTOP-TEST"
             };
 
@@ -133,7 +133,7 @@ namespace NihongoVocab.Tests
 
             Assert.Equal("ok", root.GetProperty("status").GetString());
             Assert.Equal("TampoSyncService", root.GetProperty("service").GetString());
-            Assert.Equal("1.6.3", root.GetProperty("version").GetString());
+            Assert.Equal("1.7.0", root.GetProperty("version").GetString());
             Assert.Equal("DESKTOP-TEST", root.GetProperty("name").GetString());
         }
 
@@ -410,7 +410,7 @@ namespace NihongoVocab.Tests
 
             Assert.Equal("ok", root.GetProperty("status").GetString());
             Assert.Equal("TampoSyncService", root.GetProperty("service").GetString());
-            Assert.Equal("1.6.3", root.GetProperty("version").GetString());
+            Assert.Equal("1.7.0", root.GetProperty("version").GetString());
             Assert.False(string.IsNullOrWhiteSpace(root.GetProperty("name").GetString()), "主机名称不能为空");
 
             // 3. 停止服务并验证运行状态

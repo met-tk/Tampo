@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../services/db_service.dart';
 import '../services/event_service.dart';
 import '../services/sync_service.dart';
+import '../services/update_service.dart';
 import '../services/preset_service.dart';
 import '../services/tts_service.dart';
 import 'settings_dialog.dart';
@@ -542,11 +543,35 @@ class _ImportSyncPageState extends State<ImportSyncPage> with SingleTickerProvid
               );
             },
           ),
-          // 设置按钮
-          IconButton(
-            icon: const Icon(Icons.settings_outlined, size: 20),
-            tooltip: '设置',
-            onPressed: () => SettingsDialog.show(context),
+          // 设置按钮（存在未忽略新版本时显示细微圆点）
+          ValueListenableBuilder<UpdateState>(
+            valueListenable: UpdateService.instance.stateNotifier,
+            builder: (context, _, _) {
+              final showDot = UpdateService.instance.hasUnignoredUpdate;
+              return IconButton(
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const Icon(Icons.settings_outlined, size: 20),
+                    if (showDot)
+                      Positioned(
+                        right: -2,
+                        top: -2,
+                        child: Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.primary,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                tooltip: '设置',
+                onPressed: () => SettingsDialog.show(context),
+              );
+            },
           ),
         ],
         bottom: TabBar(

@@ -1456,7 +1456,7 @@
     <value>提取成功：「{0}」 (捕获组: {1})</value>
   </data>
   <data name="VersionLabel" xml:space="preserve">
-    <value>v1.6.3</value>
+    <value>v1.7.0</value>
   </data>
   <data name="DayRolloverLabel" xml:space="preserve">
     <value>Daily Rollover Time</value>
@@ -1972,6 +1972,81 @@ Confirm unbinding?</value>
   </data>
   <data name="YomitanLookupTitle" xml:space="preserve">
     <value>Yomitan Lookup</value>
+  </data>
+  <data name="SectionUpdates" xml:space="preserve">
+    <value>App Updates</value>
+  </data>
+  <data name="AutoCheckUpdatesLabel" xml:space="preserve">
+    <value>Check for updates automatically</value>
+  </data>
+  <data name="AutoCheckUpdatesDesc" xml:space="preserve">
+    <value>Checks silently every 6 hours after launch and falls back to multi-mirror consensus if GitHub is unreachable</value>
+  </data>
+  <data name="TooltipCheckUpdates" xml:space="preserve">
+    <value>Check for updates</value>
+  </data>
+  <data name="TooltipViewNewVersion" xml:space="preserve">
+    <value>View new version</value>
+  </data>
+  <data name="TooltipOpenReleasePage" xml:space="preserve">
+    <value>Open release page in browser</value>
+  </data>
+  <data name="TooltipIgnoreVersion" xml:space="preserve">
+    <value>Ignore this version</value>
+  </data>
+  <data name="TooltipCancelDownload" xml:space="preserve">
+    <value>Cancel download</value>
+  </data>
+  <data name="TooltipStartUpdate" xml:space="preserve">
+    <value>Update now</value>
+  </data>
+  <data name="TooltipRetryUpdate" xml:space="preserve">
+    <value>Retry update</value>
+  </data>
+  <data name="UpdateDialogTitle" xml:space="preserve">
+    <value>Update Available</value>
+  </data>
+  <data name="UpdateAvailableTipFormat" xml:space="preserve">
+    <value>New version available: {0}</value>
+  </data>
+  <data name="UpdateStatusChecking" xml:space="preserve">
+    <value>Checking for updates...</value>
+  </data>
+  <data name="UpdateStatusUpToDate" xml:space="preserve">
+    <value>You are up to date</value>
+  </data>
+  <data name="UpdateStatusAvailableFormat" xml:space="preserve">
+    <value>New version v{0} available</value>
+  </data>
+  <data name="UpdateModeInstalled" xml:space="preserve">
+    <value>Installed</value>
+  </data>
+  <data name="UpdateModePortable" xml:space="preserve">
+    <value>Portable</value>
+  </data>
+  <data name="UpdateModeDev" xml:space="preserve">
+    <value>Dev</value>
+  </data>
+  <data name="UpdateAutoHint" xml:space="preserve">
+    <value>After downloading and verifying, Tampo will restart automatically to finish updating.</value>
+  </data>
+  <data name="UpdateDevHint" xml:space="preserve">
+    <value>Running in development mode. Download the update manually from GitHub Releases.</value>
+  </data>
+  <data name="UpdateManualHint" xml:space="preserve">
+    <value>Version info came from a mirror fallback. For security, please download the update manually from GitHub Releases.</value>
+  </data>
+  <data name="UpdateDefaultNotesFormat" xml:space="preserve">
+    <value>Tampo v{0} is available on GitHub.</value>
+  </data>
+  <data name="UpdateDownloadingLabel" xml:space="preserve">
+    <value>Downloading update</value>
+  </data>
+  <data name="UpdateVerifyingLabel" xml:space="preserve">
+    <value>Verifying SHA-256 integrity...</value>
+  </data>
+  <data name="UpdateInstallingLabel" xml:space="preserve">
+    <value>Handing off to silent installer...</value>
   </data>
 </root>
 
