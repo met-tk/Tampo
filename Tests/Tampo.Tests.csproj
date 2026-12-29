@@ -9,7 +9,7 @@
     <IsTestProject>true</IsTestProject>
     <TargetName>Tampo.Tests2</TargetName>
     <AssemblyName>Tampo.Tests2</AssemblyName>
-    <Version>1.7.0</Version>
+    <Version>1.7.2</Version>
     <!-- 启用 TAMPO_SYNC_SERVICE 条件编译宏 -->
     <DefineConstants>$(DefineConstants);TAMPO_SYNC_SERVICE</DefineConstants>
   </PropertyGroup>
@@ -45,6 +45,9 @@
     <Compile Include="..\Models\SyncTombstone.cs" Link="SyncTombstone.cs" />
     <Compile Include="..\Models\CleansingPreset.cs" Link="CleansingPreset.cs" />
     <Compile Include="..\Services\FsrsEngine.cs" Link="FsrsEngine.cs" />
+    <Compile Include="..\Services\JapaneseDeinflector.cs" Link="JapaneseDeinflector.cs" />
+    <Compile Include="..\Services\JapaneseInflectionRules.cs" Link="JapaneseInflectionRules.cs" />
+    <Compile Include="..\Services\JapaneseTermLookup.cs" Link="JapaneseTermLookup.cs" />
     <Compile Include="..\Services\PresetManager.cs" Link="PresetManager.cs" />
     <Compile Include="..\Services\CrashLogger.cs" Link="CrashLogger.cs" />
     <Compile Include="..\Services\LocalizationService.cs" Link="LocalizationService.cs" />

@@ -48,6 +48,7 @@ namespace NihongoVocab.Services
     public sealed class YomitanLookupResult
     {
         public string Query { get; init; } = string.Empty;
+        public string MatchedText { get; init; } = string.Empty;
         public IReadOnlyList<YomitanDefinition> Definitions { get; init; } = Array.Empty<YomitanDefinition>();
         public string? Error { get; init; }
         public bool IsSuccess => string.IsNullOrWhiteSpace(Error);
@@ -209,13 +210,6 @@ namespace NihongoVocab.Services
         public string MediaType { get; set; } = "application/octet-stream";
     }
 
-    public sealed class StandaloneToken
-    {
-        public string Text { get; init; } = string.Empty;
-        public string Reading { get; init; } = string.Empty;
-        public bool IsKnown { get; init; }
-    }
-
     /// <summary>
     /// 独立的 Yomitan V3 词典兼容层。只读取标准词典 ZIP，数据存放在 Tampo 自己的 SQLite 文件中。
     /// 这里没有 Chrome、扩展 API 或本机 host 依赖。
@@ -268,7 +262,7 @@ namespace NihongoVocab.Services
         {
             SQLitePCL.Batteries_V2.Init();
             _httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(8) };
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Tampo/1.7.0 (+https://github.com/yomidevs/yomitan)");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Tampo/1.7.2 (+https://github.com/yomidevs/yomitan)");
             _rootDirectory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "NihongoVocab", "Yomitan");
@@ -820,21 +814,27 @@ namespace NihongoVocab.Services
             await InitializeAsync();
             cancellationToken.ThrowIfCancellationRequested();
 
+            int limit = MaxEntries;
+            var match = await new JapaneseTermLookup(_database).FindAsync(query, EnableInflection, limit, cancellationToken);
             var records = new List<StandaloneTermRecord>();
-            var seen = new HashSet<int>();
-            var candidates = EnableInflection ? BuildLookupCandidates(query) : new[] { query };
-            foreach (string candidate in candidates)
+            if (match != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var matches = await _database.QueryAsync<StandaloneTermRecord>(
-                    "SELECT t.* FROM YomitanTerms t LEFT JOIN YomitanDictionaries d ON d.Id = t.DictionaryId WHERE d.Enabled = 1 AND (t.Expression = ? OR t.Reading = ?) ORDER BY COALESCE(d.Priority, 0) ASC, t.Score DESC, t.Sequence ASC LIMIT ?",
-                    candidate, candidate, MaxEntries);
-                foreach (var match in matches)
+                string parameters = string.Join(",", Enumerable.Repeat("?", match.Ids.Length));
+                var rows = await _database.QueryAsync<StandaloneTermRecord>(
+                    $"SELECT * FROM YomitanTerms WHERE Id IN ({parameters})", match.Ids.Cast<object>().ToArray());
+                var byId = rows.ToDictionary(x => x.Id);
+                foreach (int id in match.Ids)
                 {
-                    if (seen.Add(match.Id)) records.Add(match);
-                    if (records.Count >= MaxEntries) break;
+                    if (!byId.TryGetValue(id, out var row)) continue;
+                    if (match.FilteredGlossaries?.TryGetValue(id, out string? senses) == true)
+                    {
+                        row.GlossaryJson = senses;
+                        using var document = JsonDocument.Parse(senses);
+                        row.GlossaryText = GlossaryRenderer.ToPlainText(document.RootElement);
+                    }
+                    records.Add(row);
                 }
-                if (records.Count >= MaxEntries) break;
             }
             var dictionaries = await _database.Table<StandaloneDictionaryInfo>().Where(x => x.Enabled).ToListAsync();
             var enabledDictMap = dictionaries.ToDictionary(x => x.Id);
@@ -861,7 +861,8 @@ namespace NihongoVocab.Services
             var definitions = new List<YomitanDefinition>();
             foreach (var record in records)
             {
-                enabledDictMap.TryGetValue(record.DictionaryId, out var dict);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!enabledDictMap.TryGetValue(record.DictionaryId, out var dict)) continue;
                 metaByExpression.TryGetValue(record.Expression, out var metaRows);
                 definitions.Add(await ToDefinitionAsync(record, dict, enabledDictMap, metaRows ?? new List<StandaloneTermMetaRecord>()));
             }
@@ -875,7 +876,7 @@ namespace NihongoVocab.Services
                     definitions.Add(ToKanjiDefinition(kanji, dict));
                 }
             }
-            return new YomitanLookupResult { Query = query, Definitions = definitions };
+            return new YomitanLookupResult { Query = query, MatchedText = match?.Surface ?? query, Definitions = definitions };
         }
 
         public async Task<IReadOnlyList<StandaloneToken>> TokenizeAsync(string text, CancellationToken cancellationToken = default)
@@ -883,74 +884,7 @@ namespace NihongoVocab.Services
             text = text?.Trim() ?? string.Empty;
             if (text.Length == 0) return Array.Empty<StandaloneToken>();
             await InitializeAsync();
-            var tokens = new List<StandaloneToken>();
-            int position = 0;
-            const int maxTokenLength = 24;
-            while (position < text.Length)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                string? match = null;
-                int maximum = Math.Min(maxTokenLength, text.Length - position);
-                for (int length = maximum; length > 0; length--)
-                {
-                    string candidate = text.Substring(position, length);
-                    var rows = await _database.QueryAsync<StandaloneTermRecord>(
-                        "SELECT Id FROM YomitanTerms WHERE Expression = ? OR Reading = ? LIMIT 1", candidate, candidate);
-                    if (rows.Count > 0)
-                    {
-                        match = candidate;
-                        break;
-                    }
-                }
-                match ??= text[position].ToString();
-                tokens.Add(new StandaloneToken { Text = match, IsKnown = match.Length > 1 || await HasKanjiAsync(match, cancellationToken) });
-                position += match.Length;
-            }
-            return tokens;
-        }
-
-        private async Task<bool> HasKanjiAsync(string text, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var rows = await _database.QueryAsync<StandaloneKanjiRecord>("SELECT Id FROM YomitanKanji WHERE Character = ? LIMIT 1", text);
-            return rows.Count > 0;
-        }
-
-        private static IEnumerable<string> BuildLookupCandidates(string query)
-        {
-            var candidates = new List<string> { query };
-            string[] endings = { "させられない", "させられる", "させない", "させる", "られない", "られる", "ませんでした", "ました", "ません", "なかった", "なくない", "たくない", "たい", "れば", "ない", "なく", "ている", "ていた", "っている", "っていた", "て", "で", "た", "だ", "ば" };
-            foreach (string ending in endings)
-            {
-                if (!query.EndsWith(ending, StringComparison.Ordinal) || query.Length <= ending.Length) continue;
-                string stem = query[..^ending.Length];
-                AddVerbCandidates(candidates, stem);
-                break;
-            }
-            if (query.EndsWith("かった", StringComparison.Ordinal) && query.Length > 3)
-                candidates.Add(query[..^3] + "い");
-            if (query.EndsWith("くない", StringComparison.Ordinal) && query.Length > 3)
-                candidates.Add(query[..^3] + "い");
-            return candidates.Distinct(StringComparer.Ordinal);
-        }
-
-        private static void AddVerbCandidates(List<string> candidates, string stem)
-        {
-            if (string.IsNullOrWhiteSpace(stem)) return;
-            if (stem is "し" or "せ") candidates.Add("する");
-            if (stem is "来" or "き") candidates.Add("来る");
-            if (stem == "行っ") candidates.Add("行く");
-            candidates.Add(stem + "る");
-            var mappings = new Dictionary<char, char>
-            {
-                ['み'] = 'む', ['び'] = 'ぶ', ['に'] = 'ぬ', ['き'] = 'く', ['ぎ'] = 'ぐ',
-                ['し'] = 'す', ['ち'] = 'つ', ['り'] = 'る', ['い'] = 'う',
-                ['け'] = 'く', ['げ'] = 'ぐ', ['せ'] = 'す', ['て'] = 'つ', ['ね'] = 'ぬ',
-                ['べ'] = 'ぶ', ['め'] = 'む', ['れ'] = 'る', ['え'] = 'う'
-            };
-            char last = stem[^1];
-            if (mappings.TryGetValue(last, out char replacement)) candidates.Add(stem[..^1] + replacement);
-            if (last == 'っ') candidates.Add(stem[..^1] + "う");
+            return await new JapaneseTermLookup(_database).TokenizeAsync(text, EnableInflection, cancellationToken);
         }
 
         private static IReadOnlyList<StandaloneAudioSourceSetting> CreateDefaultAudioSources()

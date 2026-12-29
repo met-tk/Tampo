@@ -135,7 +135,7 @@
                                   AutomationProperties.Name="查词自动发音"/>
 
                     <StackPanel Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="4" Orientation="Horizontal" Spacing="12">
-                        <CheckBox x:Name="InflectionCheckBox" Content="启用常见活用查询" Click="OptionCheckBox_Click"/>
+                        <CheckBox x:Name="InflectionCheckBox" Content="识别日语活用" Click="OptionCheckBox_Click"/>
                         <CheckBox x:Name="StructuredContentCheckBox" Content="渲染结构化释义" Click="OptionCheckBox_Click"/>
                     </StackPanel>
 
@@ -276,9 +276,13 @@
             </ScrollViewer>
         </Grid>
 
-        <Grid Grid.Row="4" Margin="10,8,10,10">
+        <Grid Grid.Row="4" Margin="10,8,10,10" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
             <TextBlock x:Name="StatusText" Text="" FontSize="12" Opacity="0.65" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
+            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
                 <Button x:Name="PlayFirstButton" Click="PlayFirstButton_Click" Width="34" Height="32" Padding="0" IsEnabled="False"
                         AutomationProperties.Name="播放发音" ToolTipService.ToolTip="播放发音">
                     <FontIcon Glyph="&#xE767;" FontSize="14"/>

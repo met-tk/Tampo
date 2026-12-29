@@ -741,7 +741,7 @@ video, canvas, svg {
         {
             if (e.Key == Windows.System.VirtualKey.Enter)
             {
-                _ = LookupNowAsync(QueryTextBox.Text);
+                ScheduleLookup(QueryTextBox.Text, immediate: true);
                 e.Handled = true;
             }
         }
@@ -757,7 +757,7 @@ video, canvas, svg {
             catch (ObjectDisposedException) { }
         }
 
-        private void ScheduleLookup(string query, bool allowAutoPlay = true)
+        private void ScheduleLookup(string query, bool allowAutoPlay = true, bool immediate = false)
         {
             var cts = new CancellationTokenSource();
             var token = cts.Token;
@@ -767,7 +767,7 @@ video, canvas, svg {
             {
                 try
                 {
-                    await Task.Delay(220, token);
+                    if (!immediate) await Task.Delay(220, token);
                     if (!token.IsCancellationRequested) await LookupNowAsync(query, token, allowAutoPlay);
                 }
                 catch (OperationCanceledException) { }
@@ -839,19 +839,24 @@ video, canvas, svg {
             }
             if (_isClosing || cancellationToken.IsCancellationRequested) return;
             string? tokenization = null;
-            if (result.IsSuccess && result.Definitions.Count == 0 && query.Length > 1)
+            if (result.IsSuccess && result.Definitions.Count == 0 && query.Length is > 1 and <= 256)
             {
                 try
                 {
                     var tokens = await _dictionaryService.TokenizeAsync(query, cancellationToken);
-                    tokenization = string.Join(" · ", tokens.Select(x => x.Text));
+                    if (tokens.Any(t => t.IsKnown && t.Text.Length > 1))
+                        tokenization = string.Join(" · ", tokens.Select(x => x.Text));
                 }
                 catch (OperationCanceledException)
                 {
                     throw;
                 }
             }
-            App.RunOnUIThread(() => RenderResult(result, tokenization, allowAutoPlay));
+            App.RunOnUIThread(() =>
+            {
+                if (!_isClosing && !cancellationToken.IsCancellationRequested && QueryTextBox.Text.Trim() == query)
+                    RenderResult(result, tokenization, allowAutoPlay);
+            });
         }
 
         private void RenderResult(YomitanLookupResult result, string? tokenization = null, bool allowAutoPlay = true)
@@ -882,7 +887,11 @@ video, canvas, svg {
                 return;
             }
 
-            StatusText.Text = $"找到 {result.Definitions.Count} 个释义";
+            var first = result.Definitions[0];
+            string summary = $"找到 {result.Definitions.Count} 个释义";
+            StatusText.Text = result.MatchedText != first.Expression && result.MatchedText != first.Reading
+                ? $"{result.MatchedText} → {first.Expression} · {summary}"
+                : result.MatchedText != result.Query ? $"「{result.MatchedText}」 · {summary}" : summary;
             PlayFirstButton.IsEnabled = true;
             AddWordButton.IsEnabled = !string.IsNullOrWhiteSpace(result.Definitions[0].Expression);
 
@@ -1538,7 +1547,7 @@ video, canvas, svg {
             _dictionaryService.SetAudioSources(_audioSources);
             StatusText.Text = "本地查词配置已保存";
             _ = InitializeDictionaryAsync(false);
-            if (!string.IsNullOrWhiteSpace(QueryTextBox.Text)) _ = LookupNowAsync(QueryTextBox.Text, allowAutoPlay: false);
+            if (!string.IsNullOrWhiteSpace(QueryTextBox.Text)) ScheduleLookup(QueryTextBox.Text, allowAutoPlay: false, immediate: true);
         }
 
         private void LoadConfigFields()
